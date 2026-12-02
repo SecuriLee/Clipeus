@@ -66,7 +66,7 @@ ELEVATED_CLASSES = {"unresponsive-cloud-ip", "lame-delegation"}
 SNAPSHOT_FIELDS = ("dns_status", "cname", "a_records", "ipv6", "ns_servers", "ns_registration",
                    "http_status", "https_status", "final_url", "page_title", "body_sha256",
                    "cert_sha256", "cert_issuer", "cert_not_before", "disposition",
-                   "dangling_status", "dangling_class", "takeover_risk", "takeover_outcome",
+                   "dangling_status", "dangling_class", "dangling_detail", "takeover_risk", "takeover_outcome",
                    "content_abuse", "ports", "risk_score", "risk_exposure", "asn", "cdn",
                    "resource_takeover", "mx_dangling", "dmarc_rua_risk", "scanned_at")
 
@@ -310,6 +310,16 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
     elif changed("mx_dangling") and _present(new.get("mx_dangling")):
         add("warning", "mx-dangling", f"mail exchange does not resolve: {new.get('mx_dangling')}",
             "mx_dangling", old.get("mx_dangling"), new.get("mx_dangling"))
+    dangling = ("Yes", "Possibly")
+    if (new.get("dangling_status") in dangling and changed("dangling_class")
+            and not any(e["kind"] == "takeover-risk" for e in ev)):
+        # Dangling that nobody else can claim (a dead nameserver in a registered domain, a
+        # lame delegation, a cloud IP answering on nothing): no takeover alert covers it.
+        was = old.get("dangling_status") in dangling
+        add("warning", "dangling-changed" if was else "became-dangling",
+            f"{'dangling ' + str(old.get('dangling_class')) + ' -> ' if was else 'now dangling: '}"
+            f"{new.get('dangling_class')} ({new.get('dangling_detail', 'no detail')})",
+            "dangling_class", old.get("dangling_class"), new.get("dangling_class"))
     if changed("dmarc_rua_risk") and "unregistered(" in str(new.get("dmarc_rua_risk", "")):
         add("warning", "dmarc-report-domain", f"DMARC reports go to {new.get('dmarc_rua_risk')}",
             "dmarc_rua_risk", old.get("dmarc_rua_risk"), new.get("dmarc_rua_risk"))
@@ -410,10 +420,21 @@ def save_state(path: str, st: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def seed_from_baselines(st: Dict[str, Any], paths: List[str], elevated_exposure: int) -> Tuple[int, int]:
+# Changes a fresh full audit can show that must not vanish into a silent refresh.
+BASELINE_ALERT_KINDS = {"takeover-risk", "became-dangling", "dangling-changed", "ns-domain-registered",
+                        "claimable-mx", "claimable-resource", "abusive-content"}
+
+
+def seed_from_baselines(st: Dict[str, Any], paths: List[str], elevated_exposure: int,
+                        events: Optional[List[Dict[str, Any]]] = None) -> Tuple[int, int]:
     """Add the tiered hosts of each baseline audit; a baseline record newer than the
-    host's last check replaces its snapshot (a fresh full audit supersedes the state)."""
+    host's last check replaces its snapshot (a fresh full audit supersedes the state).
+    With `events`, what the audit found is reported instead of absorbed: a host new to an
+    existing watch that is at risk (high: critical; elevated and dangling: warning), and
+    takeover/dangling changes on a watched host whose snapshot the audit replaces. The
+    first seed of an empty state reports nothing (everything would be "new")."""
     added = refreshed = 0
+    report = events is not None and bool(st["hosts"])
     for p in paths:
         with open(p, encoding="utf-8") as fh:
             for line in fh:
@@ -434,10 +455,23 @@ def seed_from_baselines(st: Dict[str, Any], paths: List[str], elevated_exposure:
                         st["hosts"][host] = {"tier": t, "snapshot": snapshot(rec), "since": _iso(_now()),
                                              "last_checked": "", "cleared_at": ""}
                         added += 1
+                        dangling = rec.get("dangling_status") in ("Yes", "Possibly")
+                        if report and (t == "high" or dangling):
+                            events.append({
+                                "host": host, "tier": t, "severity": "critical" if t == "high" else "warning",
+                                "kind": "new-at-risk-host" if t == "high" else "became-dangling",
+                                "detail": (f"found by the full audit: takeover {rec.get('takeover_outcome')}, "
+                                           f"dangling {rec.get('dangling_class')}"
+                                           + (f" ({rec.get('dangling_detail')})" if dangling else "")),
+                                "field": "tier", "before": None, "after": t})
                     continue
                 seen = _parse(rec.get("scanned_at", ""))
                 last = _parse(cur.get("snapshot", {}).get("scanned_at", ""))
                 if seen and (last is None or seen > last):
+                    if report and cur.get("snapshot"):
+                        events.extend(e for e in compare(host, t or cur.get("tier", ""), cur["snapshot"],
+                                                         snapshot(rec))
+                                      if e["kind"] in BASELINE_ALERT_KINDS and e["severity"] != "info")
                     cur["snapshot"] = snapshot(rec)
                     if t:
                         cur["tier"], cur["cleared_at"] = t, ""
@@ -852,8 +886,12 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
     left = flush_outbox(alerts, log)
     st = load_state(state_path)
     if args.watch:
-        added, refreshed = seed_from_baselines(st, args.watch, elevated_exposure)
-        log(f"[watch] baseline: +{added} hosts, {refreshed} refreshed -> {state_path}")
+        seed_events: List[Dict[str, Any]] = []
+        added, refreshed = seed_from_baselines(st, args.watch, elevated_exposure, seed_events)
+        log(f"[watch] baseline: +{added} hosts, {refreshed} refreshed, {len(seed_events)} finding(s) "
+            f"-> {state_path}")
+    else:
+        seed_events = []
     if not st["hosts"]:
         log("[watch] nothing to watch: no host in the baseline is high or elevated")
         save_state(state_path, st)
@@ -865,7 +903,7 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
         f"({sum(1 for v in st['hosts'].values() if v.get('tier') == 'high')} high, "
         f"{sum(1 for v in st['hosts'].values() if v.get('tier') == 'elevated')} elevated watched)")
 
-    events: List[Dict[str, Any]] = []
+    events: List[Dict[str, Any]] = list(seed_events)
     now = _now()
     results, timed_out = audit_with_deadline(due, audit_host, workers, host_timeout)
     for host in timed_out:

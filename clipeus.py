@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.11.13"
+__version__ = "26.11.14"
 
 import argparse
 import base64
@@ -798,6 +798,9 @@ class AuditRecord:
     mx_dangling: str = "None"          # exchange=NXDOMAIN[(domain-unregistered:x|provider-released:p|provider:p)] / NOANSWER
     dmarc_rua_risk: str = "None"       # unregistered(x) / unauthorised(x) DMARC report destinations
     cname_domain_lapsed: str = "None"  # CNAME target whose registrable domain is not registered
+    # --- Appended in 26.11.14. ---
+    ns_servers_source: str = "N/A"     # own (the name's own NS) / enclosing-zone:<zone> (ns_servers are
+                                       # that zone's servers, e.g. the registry's for an unresolvable name)
 
 
 FIELDNAMES = [f.name for f in AuditRecord.__dataclass_fields__.values()]
@@ -921,6 +924,7 @@ def get_dns_audit(domain: str, rec: AuditRecord) -> Dict[str, Any]:
         if ns_records:
             rec.ns_servers = ",".join(sorted(ns_records))
             zone = ".".join(parts[i:])
+            rec.ns_servers_source = "own" if i == 0 else f"enclosing-zone:{zone}"
             own_ns = ns_records if i == 0 else ()
             break
 
@@ -1571,6 +1575,23 @@ def detect_dangling(domain: str, chain: List[str], ns: List[str], has_resolution
             return "No", "Name exists without address records (mail/TXT-only or parked zone)", "no-web-records"
         return "No", f"DNS failure ({dns_status})", "dns-failure"
     return "No", "N/A", "ok"
+
+
+def parent_ns_dangling(status: str, detail: str, cls: str, ns_ev: Optional[Dict[str, Any]]
+                       ) -> Tuple[str, str, str]:
+    """detect_dangling judges the NS the name's own zone answers with. The parent's referral
+    can still list a different, nonexistent nameserver (a typo at the registrar): resolvers
+    that follow the referral query it, so whoever can create that name answers part of the
+    traffic. Upgrade an otherwise clean verdict to a partial dangling delegation."""
+    if cls != "ok" or not ns_ev:
+        return status, detail, cls
+    own = set(ns_ev.get("own") or ())
+    addr = ns_ev.get("addresses") or {}
+    missing = [n for n in ns_ev.get("parent") or () if n not in own and addr.get(n) == "NXDOMAIN"]
+    if not missing:
+        return status, detail, cls
+    return ("Possibly", f"Parent delegation lists unresolvable NS not in the zone's own NS: "
+            f"{','.join(missing)}", "dangling-delegation")
 
 
 def _target_claimable_nxdomain(target: str) -> bool:
@@ -3750,9 +3771,14 @@ def process_domain(domain: str, session: requests.Session, args: argparse.Namesp
             rec.ns_own = ",".join(ns_ev["own"]) or "None"
             rec.ns_resolution = ";".join(f"{n}={a}" for n, a in ns_ev["addresses"].items())
             rec.ns_registration = ";".join(f"{r}={v}" for r, v in sorted(ns_ev["registration"].items())) or "N/A"
+        rec.dangling_status, rec.dangling_detail, rec.dangling_class = parent_ns_dangling(
+            rec.dangling_status, rec.dangling_detail, rec.dangling_class, ns_ev)
         was_dangling = rec.dangling_status in ("Yes", "Possibly")
         if was_dangling:
             body = load_dangling_candidate(domain, session, args, rec, raw, dns_bits, body)
+            # the re-check re-judges only the own NS; keep the parent-side finding
+            rec.dangling_status, rec.dangling_detail, rec.dangling_class = parent_ns_dangling(
+                rec.dangling_status, rec.dangling_detail, rec.dangling_class, ns_ev)
         abuse = detect_abuse(body)
         rec.content_abuse = ",".join(abuse) or "None"
         lapsed = ""
@@ -5350,6 +5376,33 @@ def selftest() -> int:
         check(any(e["kind"] == "ns-domain-registered" and e["severity"] == "critical"
                   for e in _w.compare("z.example", "high", _w.snapshot(ns0), _w.snapshot(ns1))),
               "watch: an unregistered nameserver domain becoming registered is critical")
+        ok0 = dict(dang, dangling_status="No", dangling_class="ok", takeover_risk="No", takeover_outcome="none")
+        lame = dict(ok0, dangling_status="Possibly", dangling_class="lame-delegation")
+        ev = {e["kind"]: e["severity"] for e in _w.compare("l.example", "elevated", _w.snapshot(ok0), _w.snapshot(lame))}
+        check(ev.get("became-dangling") == "warning",
+              "watch: a host that starts dangling without a takeover risk raises a warning")
+        ev = {e["kind"] for e in _w.compare("d.example.com", "high", _w.snapshot(ok0), _w.snapshot(dang))}
+        check("takeover-risk" in ev and "became-dangling" not in ev,
+              "watch: a dangling change that is a takeover risk is alerted once, as the takeover")
+        with tempfile.TemporaryDirectory() as td:
+            base = os.path.join(td, "a.jsonl")
+            def _feed(recs, st_, evs=None):
+                with open(base, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(json.dumps(r) for r in recs) + "\n")
+                return _w.seed_from_baselines(st_, [base], 40, evs)
+            t0 = "2026-01-01T00:00:00Z"
+            st_ = {"hosts": {}}
+            evs: list = []
+            _feed([dict(ok0, domain="w.example", scanned_at=t0, risk_exposure=50)], st_, evs)
+            check(not evs and "w.example" in st_["hosts"], "watch: the first seed of an empty state reports nothing")
+            evs = []
+            _feed([dict(ok0, domain="w.example", scanned_at="2026-01-08T00:00:00Z", risk_exposure=50,
+                        dangling_status="Possibly", dangling_class="dangling-delegation", dangling_detail="x"),
+                   dict(dang, domain="n.example", scanned_at="2026-01-08T00:00:00Z")], st_, evs)
+            kinds = {(e["host"], e["kind"], e["severity"]) for e in evs}
+            check(("n.example", "new-at-risk-host", "critical") in kinds
+                  and ("w.example", "became-dangling", "warning") in kinds,
+                  "watch: a full audit fed in reports new at-risk hosts and new danglers instead of absorbing them")
         sent = {}
 
         class _Resp:
@@ -5664,6 +5717,20 @@ def selftest() -> int:
         ns_ev["registration"]["exampel.test"] = "rate-limited"
         check(assess_takeover("d.example.org", [], "No", "N/A", ns_ev)["outcome"] == "none",
               "takeover: a failed registration lookup is never read as 'not registered'")
+        pev = {"parent": ("dns1.example.test", "dns4.exampel.test"),
+               "own": ("dns1.example.test", "dns2.example.test"),
+               "addresses": {"dns1.example.test": "192.0.2.1", "dns2.example.test": "192.0.2.2",
+                             "dns4.exampel.test": "NXDOMAIN"},
+               "registration": {"exampel.test": "not-registered"}}
+        st, dt, cl = parent_ns_dangling("No", "N/A", "ok", pev)
+        check(st == "Possibly" and cl == "dangling-delegation" and "dns4.exampel.test" in dt
+              and "dns1.example.test" not in dt,
+              "dangling: a nonexistent NS only in the parent referral is a partial dangling delegation")
+        pev["parent"] = ("dns1.example.test", "dns2.example.test")
+        check(parent_ns_dangling("No", "N/A", "ok", pev) == ("No", "N/A", "ok")
+              and parent_ns_dangling("No", "N/A", "ok", {}) == ("No", "N/A", "ok")
+              and parent_ns_dangling("No", "x", "nxdomain", pev) == ("No", "x", "nxdomain"),
+              "dangling: parent and own NS agree (or no evidence) = verdict unchanged")
         # S05: names that do not exist, or exist without addresses, are not dangling.
         check(detect_dangling("a.example.com", [], [], False, "NXDOMAIN") == ("No", "Name does not exist", "nxdomain"),
               "dangling: NXDOMAIN under a delegated zone is not dangling")

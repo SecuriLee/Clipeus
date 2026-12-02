@@ -461,7 +461,13 @@ Delegations are recorded from both sides where a name is a zone cut or fails to 
 `ns_parent` (the parent zone's referral), `ns_own` (the zone's own NS answer),
 `ns_resolution` (each nameserver's address or `NXDOMAIN`/`NOANSWER`/`TIMEOUT`) and
 `ns_registration` (for every nameserver that does not exist, whether its registrable domain
-is registered). `ns_servers` keeps its older meaning: the NS of the closest enclosing zone.
+is registered). `ns_servers` keeps its older meaning: the NS of the closest enclosing zone;
+`ns_servers_source` says which zone that was (`own`, or `enclosing-zone:<zone>` when the name
+has no NS of its own, e.g. the registry's servers for a delegation that does not resolve), so
+read `ns_parent` for what a registry actually delegates to. A nameserver that exists only in
+the parent's referral and does not resolve (a typo at the registrar) makes the name a
+`Possibly` `dangling-delegation` even when its own zone answers correctly: resolvers that
+follow the referral still query it.
 
 ### Manual findings (`--overrides`)
 
@@ -784,7 +790,12 @@ clipeus --watch-state out/watch.json --watch-tiers elevated    # e.g. every 6 ho
 clipeus --watch-state out/watch.json --alert-test              # check every alert sink
 ```
 Pass `--watch` again with each new full audit: a newer record replaces the stored one
-and new risky hosts are added.
+and new risky hosts are added. Watch only re-checks the hosts it holds, so new danglers
+elsewhere are found only by the next full audit; schedule one (e.g. weekly) and feed it in.
+What it finds is alerted, not absorbed: a host new to the watch in the high tier is
+`new-at-risk-host` (critical), a new elevated host that dangles is `became-dangling`
+(warning), and a takeover or dangling change on a watched host whose record the audit
+replaces is alerted as if watch had seen it. The first seed of an empty state is silent.
 
 **Tiers** come from each record's evidence, not from a host list:
 
@@ -801,7 +812,7 @@ so a record that is fixed and broken again is still seen.
 | Severity | Examples |
 |---|---|
 | critical | takeover risk rises; spam appears; a dead high-tier name starts serving; a new certificate on a high-tier name; an unregistered nameserver domain gets registered |
-| warning | CNAME, addresses, nameservers or open ports change; disposition or title changes on a high-tier host; risk score up by 20 or more |
+| warning | a host starts dangling, or its dangling class changes, without a takeover risk (`became-dangling` / `dangling-changed`: a dead nameserver in a registered domain, a lame delegation, a cloud IP answering on nothing); CNAME, addresses, nameservers or open ports change; disposition or title changes on a high-tier host; risk score up by 20 or more |
 | info | risk cleared (and the DNS changes that come with the fix); content changes on elevated hosts; tier changes; a move inside the provider the name already uses |
 
 A field whose check did not run in either record (for example ports with `--ports none`)
