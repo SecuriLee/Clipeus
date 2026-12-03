@@ -797,6 +797,20 @@ What it finds is alerted, not absorbed: a host new to the watch in the high tier
 (warning), and a takeover or dangling change on a watched host whose record the audit
 replaces is alerted as if watch had seen it. The first seed of an empty state is silent.
 
+Between full audits, `recon/dangling-sweep.py` closes most of that gap cheaply: it asks DNS
+only (no HTTP, TLS or port scan) for every known name, applies the full audit's dangling
+and takeover judgement, and writes the names that dangle now and are not yet watched.
+Audit those few names normally and pass that audit to watch:
+
+```
+recon/dangling-sweep.py --input out/targets.txt --candidates out/new.txt --watch-state out/watch.json
+clipeus --input out/new.txt --output out/new.jsonl --format jsonl
+clipeus --watch out/new.jsonl --watch-state out/watch.json --watch-tiers high
+```
+The full audit confirms each verdict (a one-off DNS failure does not survive it), and
+watch alerts what is new. More candidates than `--max-candidates` (default 500) looks
+like a resolver problem, not mass dangling: nothing is written and the exit code is 3.
+
 **Tiers** come from each record's evidence, not from a host list:
 
 | Tier | When |

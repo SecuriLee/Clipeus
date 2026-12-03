@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.11.14"
+__version__ = "26.12.0"
 
 import argparse
 import base64
