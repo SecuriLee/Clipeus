@@ -52,6 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SEVERITIES = ("info", "warning", "critical")
@@ -685,6 +686,8 @@ def send_email(conf: Dict[str, Any], to: List[str], subject: str, text: str,
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = conf.get("from") or f"clipeus@{host}"
+    msg["Date"] = formatdate(localtime=True)          # RFC 5322 requires Date; filters penalise its absence
+    msg["Message-ID"] = make_msgid(domain=str(msg["From"]).rsplit("@", 1)[-1].strip("> ") or None)
     msg["To"] = ", ".join(to)
     msg.set_content(email_body(text, events))
     if conf.get("format", "html") != "text":   # plain text stays as the first part

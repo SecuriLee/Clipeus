@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.4"
+__version__ = "26.12.5"
 
 import argparse
 import base64
@@ -5534,13 +5534,15 @@ def selftest() -> int:
                 "connect": lambda self, h, p: relay.setdefault("addr", (h, p)),
                 "starttls": lambda self, context=None: None, "quit": lambda self: None,
                 "login": lambda self, u, pw: relay.setdefault("login", True),
-                "send_message": lambda self, m: relay.setdefault("sent", True)})()
+                "send_message": lambda self, m: relay.setdefault("sent", (m["Date"], m["Message-ID"]))})()
             _w.send_email({"smtp_host": "relay.example", "smtp_connect": "192.0.2.25", "security": "none"},
                           ["a@example.com"], "s", "t", [])
         finally:
             requests.post, smtplib_mod.SMTP = _req_post, _smtp
             os.environ.pop("CLIPEUS_SELFTEST_PW", None)
             os.environ.pop("CLIPEUS_SELFTEST_HOOK", None)
+        check(relay.get("sent") and all(relay["sent"]) and relay["sent"][1].endswith("@relay.example>"),
+              "watch: alert email carries Date and Message-ID headers")
         check(failed == 0 and logged == len(evs) and sent["hook"][1]["events"] and sent["smtp"] == ("mail.example", 587)
               and sent.get("tls") and sent["login"] == ("u", "pw-from-env") and sent["mail"][0] == "a@example.com"
               and sent["parts"] == ["multipart/alternative", "text/plain", "text/html"]
