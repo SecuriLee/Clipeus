@@ -59,7 +59,7 @@ _SEV = {s: i for i, s in enumerate(SEVERITIES)}
 HIGH_OUTCOMES = {"potentially-reclaimable", "claimable-by-policy", "claimable-by-signature",
                  "claimable-ns-domain", "claimable-cname-domain", "hijack-suspected", "verified"}
 ELEVATED_OUTCOMES = {"provider-binding-review", "protected", "dangling-reserved"}
-ELEVATED_CLASSES = {"unresponsive-cloud-ip", "lame-delegation"}
+ELEVATED_CLASSES = {"unresponsive-cloud-ip", "lame-delegation", "orphan-risk"}
 
 # Fields compared between two records of the same host. Anything else may change
 # freely (latency, scan time, ...) without an alert.
@@ -104,7 +104,9 @@ def tier_of(rec: Dict[str, Any], elevated_exposure: int = 40) -> Optional[str]:
     domain, a dangling CNAME whose claimability is unknown, a claimable page
     resource, or an MX in an unregistered domain. Stale records nobody
     else can claim (protected, reserved, a dead nameserver in a registered domain)
-    are elevated: still watched, so a change is seen, but not as an emergency."""
+    are elevated: still watched, so a change is seen, but not as an emergency. So is
+    orphan-risk (a live name held only while the owner keeps a re-registrable provider
+    resource): its deletion shows up as a dangling CNAME, which alerts."""
     outcome = rec.get("takeover_outcome", "N/A")
     if (rec.get("takeover_risk") in ("Yes", "Possibly") or outcome in HIGH_OUTCOMES
             or rec.get("content_abuse", "None") not in ("None", "", "N/A")
@@ -316,7 +318,11 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
         # Dangling that nobody else can claim (a dead nameserver in a registered domain, a
         # lame delegation, a cloud IP answering on nothing): no takeover alert covers it.
         was = old.get("dangling_status") in dangling
-        add("warning", "dangling-changed" if was else "became-dangling",
+        # orphan-risk re-labels a name that still resolves (and an idle cloud address
+        # behind a provider name): logged, not mailed; losing the name alerts as dangling.
+        quiet = new.get("dangling_class") == "orphan-risk" and old.get("dangling_class") in (
+            None, "N/A", "ok", "unresponsive-cloud-ip")
+        add("info" if quiet else "warning", "dangling-changed" if was else "became-dangling",
             f"{'dangling ' + str(old.get('dangling_class')) + ' -> ' if was else 'now dangling: '}"
             f"{new.get('dangling_class')} ({new.get('dangling_detail', 'no detail')})",
             "dangling_class", old.get("dangling_class"), new.get("dangling_class"))
@@ -457,8 +463,10 @@ def seed_from_baselines(st: Dict[str, Any], paths: List[str], elevated_exposure:
                         added += 1
                         dangling = rec.get("dangling_status") in ("Yes", "Possibly")
                         if report and (t == "high" or dangling):
+                            orphan = rec.get("dangling_class") == "orphan-risk"
                             events.append({
-                                "host": host, "tier": t, "severity": "critical" if t == "high" else "warning",
+                                "host": host, "tier": t,
+                                "severity": "critical" if t == "high" else "info" if orphan else "warning",
                                 "kind": "new-at-risk-host" if t == "high" else "became-dangling",
                                 "detail": (f"found by the full audit: takeover {rec.get('takeover_outcome')}, "
                                            f"dangling {rec.get('dangling_class')}"

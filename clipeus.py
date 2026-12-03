@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.0"
+__version__ = "26.12.1"
 
 import argparse
 import base64
@@ -1592,6 +1592,31 @@ def parent_ns_dangling(status: str, detail: str, cls: str, ns_ev: Optional[Dict[
         return status, detail, cls
     return ("Possibly", f"Parent delegation lists unresolvable NS not in the zone's own NS: "
             f"{','.join(missing)}", "dangling-delegation")
+
+
+def orphan_risk(host: str, chain: List[str], idle: bool) -> Optional[Tuple[str, str]]:
+    """A live CNAME into a provider namespace whose names anyone can register again once
+    the resource is deleted (policy "released"), with nothing tying the name to this host
+    (no verification record, or no scheme the provider supports). Not claimable today; the
+    only thing preventing a takeover is that the owner keeps the resource. Returns
+    (status, detail) or None. `idle` = the endpoint answers on nothing probed, which makes
+    an abandoned resource, and so its eventual deletion, more likely."""
+    for name in chain:
+        name = name.lower().rstrip(".")
+        provider = provider_of([name])
+        if not provider and not any(k in name for k in TAKEOVER_NAME_POLICY):
+            continue                       # an own or unknown hop: keep following the chain
+        # Only the first provider hop is the owner's resource; later hops are the provider's
+        # own infrastructure (an App Service name CNAMEs on to Microsoft's cloudapp hosts).
+        if name_policy(name) != "released" or _UNIQUE_DEFAULT_HOST_RE.search(name):
+            return None
+        tmpl = TAKEOVER_BINDING_TXT.get(provider)
+        if tmpl and _resolve(tmpl.format(host=host), "TXT"):
+            return None
+        bind = "no verification record" if tmpl else "no verification scheme known"
+        return ("Possibly", f"{'idle' if idle else 'live'}: CNAME to {name} ({provider}); name re-registrable "
+                f"by anyone once deleted; {bind}{'; endpoint answers on no probed port' if idle else ''}")
+    return None
 
 
 def _target_claimable_nxdomain(target: str) -> bool:
@@ -3150,6 +3175,10 @@ def score_parts(rec: AuditRecord) -> Dict[str, Any]:
                 f"{'' if verified else ', claim not verified'})", confirmed=verified)
     elif rec.takeover_risk == "Possibly":
         add("exposure", 25, f"Possible takeover ({rec.takeover_outcome})", confirmed=False)
+    elif rec.dangling_class == "orphan-risk":
+        idle = rec.dangling_detail.startswith("idle")
+        add("exposure", 30 if idle else 10,
+            f"Orphan risk ({'idle ' if idle else ''}re-registrable provider name, no binding)", confirmed=False)
     elif rec.dangling_class == "unresponsive-cloud-ip":
         add("exposure", 10, "Possibly dangling (unresponsive-cloud-ip)", confirmed=False)
     elif rec.dangling_status in ("Yes", "Possibly"):
@@ -3850,11 +3879,17 @@ def process_domain(domain: str, session: requests.Session, args: argparse.Namesp
         rec.reachability = describe_reachability(rec, port_scanned)
         rec.endpoint_ids, rec.site_id = endpoint_ids(rec), site_id(rec)
         # An address at a cloud provider that answers nothing may be a released IP.
-        if (rec.dangling_class == "ok" and rec.hosting_class == "cloud" and not rec.ports
-                and rec.http_status in ("0", "") and rec.https_status in ("0", "")
-                and rec.tls_handshake in ("N/A", "no-listener")):
+        idle = (not rec.ports and rec.http_status in ("0", "") and rec.https_status in ("0", "")
+                and rec.tls_handshake in ("N/A", "no-listener"))
+        if rec.dangling_class == "ok" and rec.hosting_class == "cloud" and idle:
             rec.dangling_status, rec.dangling_class = "Possibly", "unresponsive-cloud-ip"
             rec.dangling_detail = f"{rec.ip} ({rec.network_owner}) answers on no probed port"
+        # A live name held only because the owner keeps a re-registrable provider resource.
+        if rec.dangling_class in ("ok", "unresponsive-cloud-ip") and rec.takeover_risk not in ("Yes", "Possibly"):
+            orphan = orphan_risk(domain, dns_bits["chain"], idle)
+            if orphan:
+                rec.dangling_status, rec.dangling_detail = orphan
+                rec.dangling_class = "orphan-risk"
         if INGEST is None:
             rec.scanner_findings = "not_run"
 
@@ -5300,6 +5335,30 @@ def selftest() -> int:
         check(assess_takeover("u.example.com", [uq], risk_u, det_u)["outcome"] == "dangling-reserved",
               "takeover: a unique default hostname cannot be recreated (dangling, reserved)")
         globals()["_target_claimable_nxdomain"] = lambda t: t.startswith("gone")
+        o_idle = orphan_risk("m.example.com", ["p.trafficmanager.net", "v.westeurope.cloudapp.azure.com"], True)
+        check(orphan_risk("a.example.com", ["app.azurewebsites.net", "waws-prod-am2-001.cloudapp.net"], True) is None,
+              "orphan-risk: only the first provider hop counts (App Service -> Microsoft's own cloudapp host)")
+        check(o_idle and o_idle[0] == "Possibly" and o_idle[1].startswith("idle: CNAME to p.trafficmanager.net")
+              and (orphan_risk("m.example.com", ["p.trafficmanager.net"], False) or ("", ""))[1].startswith("live")
+              and orphan_risk("w.example.com", ["app.azurewebsites.net"], True) is None
+              and orphan_risk("e.example.com", ["x.elb.amazonaws.com"], True) is None
+              and orphan_risk("n.example.com", [], True) is None,
+              "orphan-risk: live CNAME into a re-registrable provider name without binding; idle vs live")
+        import watch as _wo
+        def _w_tier_probe(d):
+            return _wo.tier_of({"dangling_status": "Possibly", "dangling_class": "orphan-risk",
+                                "dangling_detail": d, "takeover_outcome": "none"})
+        check(_w_tier_probe("idle: x") == "elevated" and _w_tier_probe("live: x") == "elevated",
+              "watch: orphan-risk is elevated tier, idle or live")
+        _oe = _wo.compare("o.example.com", "elevated",
+                          {"dangling_status": "Possibly", "dangling_class": "unresponsive-cloud-ip"},
+                          {"dangling_status": "Possibly", "dangling_class": "orphan-risk", "dangling_detail": "idle: x"})
+        _ge = _wo.compare("o.example.com", "elevated",
+                          {"dangling_status": "Possibly", "dangling_class": "orphan-risk"},
+                          {"dangling_status": "Yes", "dangling_class": "dangling-cname", "dangling_detail": "gone"})
+        check(any(e["kind"] == "dangling-changed" and e["severity"] == "info" for e in _oe)
+              and any(e["kind"] == "dangling-changed" and e["severity"] == "warning" for e in _ge),
+              "watch: re-labelling to orphan-risk is logged quietly; orphan-risk -> dangling-cname warns")
         risk, det = detect_takeover(["gone.eastus.cloudapp.azure.com"], "")
         tk = assess_takeover("x.example.com", ["gone.eastus.cloudapp.azure.com"], risk, det)
         check(tk["risk"] == "Yes" and tk["outcome"] == "claimable-by-policy" and tk["confidence"] == "High"

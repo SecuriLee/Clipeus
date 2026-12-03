@@ -592,7 +592,11 @@ Two independent modes:
 - **Dangling / takeover** — judged on the name's **own** delegation, never the parent
   zone's. `dangling_class`: `dangling-cname`, `dangling-delegation` (NS hosts gone),
   `lame-delegation` (delegated servers do not answer), `unresponsive-cloud-ip` (cloud
-  address answering on no probed port) are suspect; `nxdomain`, `no-web-records`,
+  address answering on no probed port), `orphan-risk` (a CNAME into a provider whose
+  names anyone can register again after deletion, with no verification record binding
+  it to the host: held only while the owner keeps the resource; `idle: ...` detail when
+  the endpoint answers on nothing; watched in the elevated tier, re-labelling to it is
+  logged without mail, and losing the name alerts as a dangling CNAME) are suspect; `nxdomain`, `no-web-records`,
   `dns-failure`, `ok` are not dangling. Plus a ~30-provider takeover fingerprint table.
 - **TLS** — each property judged on its own: `tls_handshake`, `tls_hostname`,
   `tls_trust` (checked ignoring dates, so an expired chain still reports its trust),
@@ -794,7 +798,7 @@ and new risky hosts are added. Watch only re-checks the hosts it holds, so new d
 elsewhere are found only by the next full audit; schedule one (e.g. weekly) and feed it in.
 What it finds is alerted, not absorbed: a host new to the watch in the high tier is
 `new-at-risk-host` (critical), a new elevated host that dangles is `became-dangling`
-(warning), and a takeover or dangling change on a watched host whose record the audit
+(warning; info for `orphan-risk`), and a takeover or dangling change on a watched host whose record the audit
 replaces is alerted as if watch had seen it. The first seed of an empty state is silent.
 
 Between full audits, `recon/dangling-sweep.py` closes most of that gap cheaply: it asks DNS
@@ -827,7 +831,7 @@ so a record that is fixed and broken again is still seen.
 |---|---|
 | critical | takeover risk rises; spam appears; a dead high-tier name starts serving; a new certificate on a high-tier name; an unregistered nameserver domain gets registered |
 | warning | a host starts dangling, or its dangling class changes, without a takeover risk (`became-dangling` / `dangling-changed`: a dead nameserver in a registered domain, a lame delegation, a cloud IP answering on nothing); CNAME, addresses, nameservers or open ports change; disposition or title changes on a high-tier host; risk score up by 20 or more |
-| info | risk cleared (and the DNS changes that come with the fix); content changes on elevated hosts; tier changes; a move inside the provider the name already uses |
+| info | risk cleared (and the DNS changes that come with the fix); a name re-labelled or found as `orphan-risk` (still resolves; its loss alerts as a dangling CNAME); content changes on elevated hosts; tier changes; a move inside the provider the name already uses |
 
 A field whose check did not run in either record (for example ports with `--ports none`)
 is not compared, so "not looked at" never reads as "gone"; nor is the output of a check

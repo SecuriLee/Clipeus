@@ -44,6 +44,11 @@ def verdict(name: str, use_whois: bool) -> dict:
         ns_ev = C.delegation_evidence(name, bits["ns"], bits["zone"], bits["zone_ns"],
                                       bits["has_resolution"], rec.dns_status, use_whois=use_whois)
         status, detail, cls = C.parent_ns_dangling(status, detail, cls, ns_ev)
+        if cls == "ok":
+            # DNS alone cannot tell idle from live: record it as live; the audit decides.
+            orphan = C.orphan_risk(name, bits["chain"], idle=False)
+            if orphan:
+                (status, detail), cls = orphan, "orphan-risk"
         lapsed = (C.lapsed_cname_domain(name, bits["chain"], use_whois=use_whois)
                   if cls == "dangling-cname" else "")
         risk, rdetail = C.detect_takeover(bits["chain"], "")
