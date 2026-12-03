@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.2"
+__version__ = "26.12.3"
 
 import argparse
 import base64
@@ -5356,6 +5356,14 @@ def selftest() -> int:
         _ge = _wo.compare("o.example.com", "elevated",
                           {"dangling_status": "Possibly", "dangling_class": "orphan-risk"},
                           {"dangling_status": "Yes", "dangling_class": "dangling-cname", "dangling_detail": "gone"})
+        _re = _wo.compare("o.example.com", "elevated",
+                          {"dangling_status": "No", "dangling_class": "dns-failure", "risk_score": 10,
+                           "score_notes": "Possibly dangling (unresponsive-cloud-ip) (+10, unconfirmed)"},
+                          {"dangling_status": "Possibly", "dangling_class": "orphan-risk", "dangling_detail": "idle: x",
+                           "risk_score": 30,
+                           "score_notes": "Orphan risk (idle re-registrable provider name, no binding) (+30, unconfirmed)"})
+        check(_re and all(e["severity"] == "info" for e in _re),
+              "watch: becoming orphan-risk from any class, and its score rise, are logged without mail")
         check(any(e["kind"] == "dangling-changed" and e["severity"] == "info" for e in _oe)
               and any(e["kind"] == "dangling-changed" and e["severity"] == "warning" for e in _ge),
               "watch: re-labelling to orphan-risk is logged quietly; orphan-risk -> dangling-cname warns")

@@ -321,8 +321,7 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
         was = old.get("dangling_status") in dangling
         # orphan-risk re-labels a name that still resolves (and an idle cloud address
         # behind a provider name): logged, not mailed; losing the name alerts as dangling.
-        quiet = new.get("dangling_class") == "orphan-risk" and old.get("dangling_class") in (
-            None, "N/A", "ok", "unresponsive-cloud-ip")
+        quiet = new.get("dangling_class") == "orphan-risk"
         add("info" if quiet else "warning", "dangling-changed" if was else "became-dangling",
             f"{'dangling ' + str(old.get('dangling_class')) + ' -> ' if was else 'now dangling: '}"
             f"{new.get('dangling_class')} ({new.get('dangling_detail', 'no detail')})",
@@ -380,10 +379,14 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
     except (TypeError, ValueError):
         d = 0
     if d >= 20:
-        add("warning", "risk-increased", f"risk score +{d} ({old.get('risk_score')} -> {new.get('risk_score')})",
+        reasons = score_reasons(old.get("score_notes") if "score_notes" in old else None, new.get("score_notes"))
+        # A rise that only re-labels a still-resolving name as orphan-risk is not news.
+        added = [r for r in reasons or [] if r.startswith("+")]
+        orphan_only = bool(added) and all(r.startswith("+ Orphan risk") for r in added)
+        add("info" if orphan_only else "warning", "risk-increased",
+            f"risk score +{d} ({old.get('risk_score')} -> {new.get('risk_score')})",
             "risk_score", old.get("risk_score"), new.get("risk_score"))
-        ev[-1]["reasons"] = score_reasons(old.get("score_notes") if "score_notes" in old else None,
-                                          new.get("score_notes"))
+        ev[-1]["reasons"] = reasons
     if private_only(new) and not any(e["kind"] in ("takeover-risk", "abusive-content", "ns-domain-registered",
                                                    "claimable-resource", "claimable-mx")
                                      for e in ev):
