@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -408,6 +409,24 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
 
 # ---------------------------------------------------------------- state
 
+@contextmanager
+def locked(path: str):
+    """Exclusive lock on `path`.lock for a short read-modify-write. Watch runs of different
+    tiers overlap (an elevated run takes far longer than the high-tier interval), so each
+    run holds the lock only while it reads and writes the state, never while it audits."""
+    try:
+        import fcntl
+    except ImportError:                  # no fcntl (Windows): runs are not serialised
+        yield
+        return
+    with open(path + ".lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def load_state(path: str) -> Dict[str, Any]:
     if not os.path.isfile(path):
         return {"version": 1, "hosts": {}}
@@ -702,6 +721,11 @@ def _deliver(send: Callable[[], None], waits: List[int], log: Callable[[str], No
 
 
 def _outbox_add(path: str, item: Dict[str, Any]) -> None:
+    with locked(path):
+        _outbox_add_unlocked(path, item)
+
+
+def _outbox_add_unlocked(path: str, item: Dict[str, Any]) -> None:
     box = []
     if os.path.isfile(path):
         try:
@@ -717,6 +741,13 @@ def flush_outbox(alerts: Dict[str, Any], log: Callable[[str], None]) -> int:
     """Re-send alerts a previous run could not deliver. Returns how many remain."""
     path = alerts.get("outbox")
     if not path or not os.path.isfile(path):
+        return 0
+    with locked(path):
+        return _flush_outbox_unlocked(path, alerts, log)
+
+
+def _flush_outbox_unlocked(path: str, alerts: Dict[str, Any], log: Callable[[str], None]) -> int:
+    if not os.path.isfile(path):
         return 0
     try:
         box = json.load(open(path, encoding="utf-8"))
@@ -892,21 +923,22 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
         return 5 if failed else 0
 
     left = flush_outbox(alerts, log)
-    st = load_state(state_path)
-    if args.watch:
-        seed_events: List[Dict[str, Any]] = []
-        added, refreshed = seed_from_baselines(st, args.watch, elevated_exposure, seed_events)
-        log(f"[watch] baseline: +{added} hosts, {refreshed} refreshed, {len(seed_events)} finding(s) "
-            f"-> {state_path}")
-    else:
-        seed_events = []
-    if not st["hosts"]:
-        log("[watch] nothing to watch: no host in the baseline is high or elevated")
-        save_state(state_path, st)
-        return 0
-
     want = {"high": ("high",), "elevated": ("elevated",), "all": ("high", "elevated")}[args.watch_tiers]
-    due = sorted(h for h, v in st["hosts"].items() if v.get("tier") in want)
+    # Short lock: seed and pick the due hosts, then let go while auditing, so a long
+    # elevated run never holds up the high tier. Results are merged into a fresh read.
+    with locked(state_path):
+        st = load_state(state_path)
+        seed_events: List[Dict[str, Any]] = []
+        if args.watch:
+            added, refreshed = seed_from_baselines(st, args.watch, elevated_exposure, seed_events)
+            log(f"[watch] baseline: +{added} hosts, {refreshed} refreshed, {len(seed_events)} finding(s) "
+                f"-> {state_path}")
+            save_state(state_path, st)
+        if not st["hosts"]:
+            log("[watch] nothing to watch: no host in the baseline is high or elevated")
+            save_state(state_path, st)
+            return 0
+        due = sorted(h for h, v in st["hosts"].items() if v.get("tier") in want)
     log(f"[watch] checking {len(due)} host(s), tiers {','.join(want)} "
         f"({sum(1 for v in st['hosts'].values() if v.get('tier') == 'high')} high, "
         f"{sum(1 for v in st['hosts'].values() if v.get('tier') == 'elevated')} elevated watched)")
@@ -914,8 +946,36 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
     events: List[Dict[str, Any]] = list(seed_events)
     now = _now()
     results, timed_out = audit_with_deadline(due, audit_host, workers, host_timeout)
+    with locked(state_path):
+        st = load_state(state_path)      # another run may have saved while we audited
+        retired = _merge_results(st, results, timed_out, events, log, now, elevated_exposure,
+                                 keep_days, host_timeout)
+        st["last_run"] = {"at": _iso(now), "tiers": list(want), "checked": len(due), "events": len(events)}
+        save_state(state_path, st)
+
+    for e in sorted(events, key=lambda e: (-_SEV[e["severity"]], e["host"])):
+        log(f"[watch] [{e['severity']}] {e['host']} ({e['tier']}): {e['kind']} — {e['detail']}"
+            + (f" — why: {'; '.join(e['reasons'])}" if e.get("reasons") else ""))
+    failed = dispatch(events, alerts, log, ",".join(want))
+    floor = _SEV.get(alerts.get("min_severity", "warning"), 1)
+    loud = sum(1 for e in events if _SEV[e["severity"]] >= floor)
+    log(f"[watch] done: {len(events)} change(s), {loud} alerted, {len(retired)} retired; "
+        f"log -> {alerts['log']}")
+    if failed or left:
+        return 5
+    return 4 if loud else 0
+
+
+def _merge_results(st: Dict[str, Any], results: List[Tuple[str, Any]], timed_out: List[str],
+                   events: List[Dict[str, Any]], log: Callable[[str], None], now: datetime,
+                   elevated_exposure: int, keep_days: int, host_timeout: int) -> List[str]:
+    """Fold one run's audit results into the state (under the state lock). Each host is
+    compared with the newest snapshot, so a host another run checked meanwhile is not
+    alerted twice; a host removed meanwhile is skipped. Returns the hosts retired."""
     for host in timed_out:
-        entry = st["hosts"][host]
+        entry = st["hosts"].get(host)
+        if entry is None:
+            continue
         entry["timeouts"] = int(entry.get("timeouts", 0)) + 1
         log(f"[watch] {host}: no result within {host_timeout}s (slow or tarpitted); state kept, "
             f"{entry['timeouts']} timeout(s) in a row")
@@ -926,7 +986,9 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
                                      "(slow, filtered or tarpitted); nothing compared",
                            "field": "", "before": None, "after": None})
     for host, rec in results:
-        entry = st["hosts"][host]
+        entry = st["hosts"].get(host)
+        if entry is None:
+            continue
         entry["timeouts"] = 0
         if rec is None or rec.get("error"):
             log(f"[watch] {host}: audit error ({(rec or {}).get('error', 'none returned')}); state kept")
@@ -956,17 +1018,4 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
     retired = [h for h, v in st["hosts"].items() if v.get("tier") == "retired"]
     for h in retired:
         del st["hosts"][h]
-    st["last_run"] = {"at": _iso(now), "tiers": list(want), "checked": len(due), "events": len(events)}
-    save_state(state_path, st)
-
-    for e in sorted(events, key=lambda e: (-_SEV[e["severity"]], e["host"])):
-        log(f"[watch] [{e['severity']}] {e['host']} ({e['tier']}): {e['kind']} — {e['detail']}"
-            + (f" — why: {'; '.join(e['reasons'])}" if e.get("reasons") else ""))
-    failed = dispatch(events, alerts, log, ",".join(want))
-    floor = _SEV.get(alerts.get("min_severity", "warning"), 1)
-    loud = sum(1 for e in events if _SEV[e["severity"]] >= floor)
-    log(f"[watch] done: {len(events)} change(s), {loud} alerted, {len(retired)} retired; "
-        f"log -> {alerts['log']}")
-    if failed or left:
-        return 5
-    return 4 if loud else 0
+    return retired

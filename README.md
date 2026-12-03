@@ -785,6 +785,8 @@ Watch mode re-audits only the hosts whose last record shows higher risk, compare
 new record with the previous one, and alerts on significant changes. It is a short
 run for cron or a systemd timer, not a daemon.
 
+Runs of different tiers may overlap (an elevated run can take longer than the high-tier interval); each run locks the state file (`<state>.lock`) only while it reads and writes it, never while auditing, and merges its results into the newest state. No external lock is needed.
+
 ```
 # seed from the latest full audit, then check the high tier
 clipeus --watch out/audit.jsonl --watch-state out/watch.json --watch-tiers high

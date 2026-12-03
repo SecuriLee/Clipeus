@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.1"
+__version__ = "26.12.2"
 
 import argparse
 import base64
@@ -5462,6 +5462,30 @@ def selftest() -> int:
             check(("n.example", "new-at-risk-host", "critical") in kinds
                   and ("w.example", "became-dangling", "warning") in kinds,
                   "watch: a full audit fed in reports new at-risk hosts and new danglers instead of absorbing them")
+            # Overlapping runs: the state lock is short and serialises writers; a host
+            # removed by another run while this one audited is skipped, not a crash.
+            import threading as _th
+            sp = os.path.join(td, "state.json")
+            _w.save_state(sp, {"version": 1, "hosts": {}})
+            held = _th.Event()
+
+            def _hold():
+                with _w.locked(sp):
+                    held.set()
+                    time.sleep(0.3)
+            _t = _th.Thread(target=_hold)
+            _t.start()
+            held.wait()
+            _t0 = time.time()
+            with _w.locked(sp):
+                waited = time.time() - _t0
+            _t.join()
+            st_ = {"hosts": {"k.example": {"tier": "elevated", "snapshot": {}, "timeouts": 0}}}
+            evs = []
+            _w._merge_results(st_, [("k.example", dict(ok0, domain="k.example")), ("gone.example", dict(ok0))],
+                              ["gone2.example"], evs, lambda m: None, _w._now(), 40, 7, 300)
+            check(waited >= 0.2 and "gone.example" not in st_["hosts"] and st_["hosts"]["k.example"]["last_checked"],
+                  "watch: state lock serialises writers; results for hosts removed meanwhile are skipped")
         sent = {}
 
         class _Resp:
