@@ -128,12 +128,18 @@ def tier_of(rec: Dict[str, Any], elevated_exposure: int = 40) -> Optional[str]:
 
 
 # Snapshot field -> the check in the record's `checks` column that produces it. A
-# field whose check did not run this time (e.g. a watch run with --ports none) is
-# left out, so "not looked at" never reads as "gone". A check that failed is left out
-# too: its partial output (e.g. a filter answering every port) is not a result.
+# field whose check did not run this time (e.g. a watch run with --ports none) or did
+# not complete (timeout, error) is left out, so "not looked at" never reads as "gone".
+# `failed` is a verdict (the check ran and found something: a dangling MX, an exposed
+# port, an unhealthy certificate), so its value is exactly what must be compared.
 FIELD_CHECK = {"ports": "ports", "cert_sha256": "tls", "cert_issuer": "tls", "cert_not_before": "tls",
                "ns_registration": "rdap", "resource_takeover": "resources", "mx_dangling": "mx",
-               "dmarc_rua_risk": "mx"}
+               "dmarc_rua_risk": "dmarc"}
+CHECK_NO_RESULT = ("not_run", "timeout", "error")
+# Snapshots from before 26.12.4 dropped these fields whenever their check found something,
+# so the stored value can be stale. The first run after the upgrade adopts the fresh value
+# silently instead of alerting on a "change" that is only the bug going away.
+SNAPSHOT_VERSION = 2
 
 
 def _empty(v: Any) -> bool:
@@ -155,7 +161,7 @@ def snapshot(rec: Dict[str, Any]) -> Dict[str, Any]:
     checks = dict(p.split("=", 1) for p in str(rec.get("checks", "")).split(";") if "=" in p)
     snap = {k: (_norm(k, rec.get(k, "N/A")) if k in SET_FIELDS else rec.get(k, "N/A"))
             for k in SNAPSHOT_FIELDS
-            if not (k in FIELD_CHECK and checks.get(FIELD_CHECK[k]) in ("not_run", "failed"))}
+            if not (k in FIELD_CHECK and checks.get(FIELD_CHECK[k]) in CHECK_NO_RESULT)}
     if ("ports" in snap and checks.get("ports") == "not_applicable"
             and str(rec.get("cdn", "No")) not in ("No", "", "N/A", "None")):
         snap["ports"] = PORTS_CDN
@@ -203,6 +209,19 @@ def private_only(snap: Dict[str, Any]) -> bool:
                                    for a in addrs)
     except ValueError:
         return False
+
+
+def adopt_fixed_fields(entry: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
+    """For a snapshot older than SNAPSHOT_VERSION, take the check-backed fields from `new`
+    without comparing them (see SNAPSHOT_VERSION). Mutates entry; returns the fields adopted."""
+    if int(entry.get("snap_v", 1)) >= SNAPSHOT_VERSION:
+        return []
+    old = entry.setdefault("snapshot", {})
+    took = [f for f in FIELD_CHECK if f in new and old.get(f) != new[f]]
+    for f in took:
+        old[f] = new[f]
+    entry["snap_v"] = SNAPSHOT_VERSION
+    return took
 
 
 def hold_empty(entry: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
@@ -481,7 +500,7 @@ def seed_from_baselines(st: Dict[str, Any], paths: List[str], elevated_exposure:
                 if cur is None:
                     if t:
                         st["hosts"][host] = {"tier": t, "snapshot": snapshot(rec), "since": _iso(_now()),
-                                             "last_checked": "", "cleared_at": ""}
+                                             "last_checked": "", "cleared_at": "", "snap_v": SNAPSHOT_VERSION}
                         added += 1
                         dangling = rec.get("dangling_status") in ("Yes", "Possibly")
                         if report and (t == "high" or dangling):
@@ -499,10 +518,11 @@ def seed_from_baselines(st: Dict[str, Any], paths: List[str], elevated_exposure:
                 last = _parse(cur.get("snapshot", {}).get("scanned_at", ""))
                 if seen and (last is None or seen > last):
                     if report and cur.get("snapshot"):
+                        adopt_fixed_fields(cur, snapshot(rec))
                         events.extend(e for e in compare(host, t or cur.get("tier", ""), cur["snapshot"],
                                                          snapshot(rec))
                                       if e["kind"] in BASELINE_ALERT_KINDS and e["severity"] != "info")
-                    cur["snapshot"] = snapshot(rec)
+                    cur["snapshot"], cur["snap_v"] = snapshot(rec), SNAPSHOT_VERSION
                     if t:
                         cur["tier"], cur["cleared_at"] = t, ""
                     refreshed += 1
@@ -1004,6 +1024,9 @@ def _merge_results(st: Dict[str, Any], results: List[Tuple[str, Any]], timed_out
             continue
         for f in hold_empty(entry, new):
             log(f"[watch] {host}: {f} came back empty; last value kept until the next run confirms")
+        took = adopt_fixed_fields(entry, new)
+        if took:
+            log(f"[watch] {host}: adopted {','.join(took)} without comparing (snapshot from before 26.12.4)")
         old_tier = entry.get("tier")
         events += compare(host, old_tier, entry.get("snapshot", {}), new)
         t = tier_of(rec, elevated_exposure)

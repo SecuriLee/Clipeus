@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.3"
+__version__ = "26.12.4"
 
 import argparse
 import base64
@@ -5571,8 +5571,18 @@ def selftest() -> int:
         ev = _w.compare("h.example", "elevated", _w.snapshot(base),
                         _w.snapshot({**base, "cname": "other.example.net"}))
         check([e["severity"] for e in ev] == ["warning"], "watch: a new first CNAME hop still alerts")
-        s_failed = _w.snapshot({**base, "ports": "21,22,23,445", "checks": "ports=failed"})
-        check("ports" not in s_failed, "watch: the output of a failed check (ports=failed) is not compared")
+        s_failed = _w.snapshot({**base, "ports": "21,22,23,445", "checks": "ports=error"})
+        check("ports" not in s_failed, "watch: the output of a check that did not complete (ports=error) is not compared")
+        s_mx = _w.snapshot({**base, "mx_dangling": "localhost=NXDOMAIN", "checks": "mx=failed;ports=failed",
+                            "ports": "22"})
+        check(s_mx.get("mx_dangling") == "localhost=NXDOMAIN" and s_mx.get("ports") == "22",
+              "watch: a check that found something (failed = verdict) keeps its value in the snapshot")
+        _ent = {"snapshot": {**_w.snapshot(base), "mx_dangling": "None"}}
+        _new = _w.snapshot({**base, "mx_dangling": "localhost=NXDOMAIN", "checks": "mx=failed"})
+        _took = _w.adopt_fixed_fields(_ent, _new)
+        check(_took == ["mx_dangling"] and not _w.compare("h.example", "elevated", _ent["snapshot"], _new)
+              and _w.adopt_fixed_fields(_ent, _new) == [],
+              "watch: a pre-26.12.4 snapshot adopts fixed fields once, silently")
         _cdnrec = {**base, "ports": "", "cdn": "Cloudflare", "checks": "ports=not_applicable"}
         s_cdn = _w.snapshot(_cdnrec)
         ev_out = _w.compare("h.example", "elevated", _w.snapshot({**base, "ports": "443,80,8080,8443",
