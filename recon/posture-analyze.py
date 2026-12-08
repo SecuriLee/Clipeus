@@ -263,6 +263,11 @@ def analyze_record(r: dict):
         out.append(("medium", "legacy-tls",
                     f"min={tmin} max={tmax} cipher={_s(r.get('tls_cipher'))}",
                     "Disable TLS 1.0/1.1; require TLS 1.2+ (prefer 1.3)."))
+    pq = _s(r.get("tls_pq_kex"))
+    if pq == "no-tls13" or pq in ("no", "supported-not-preferred"):
+        out.append(("low", "no-pq-kex",
+                    f"tls_pq_kex={pq} group={_s(r.get('tls_pq_group'))} min={tmin} max={tmax}",
+                    "Enable TLS 1.3 with a hybrid post-quantum group (X25519MLKEM768) and prefer it."))
     th = _s(r.get("tls_health"))
     if th and th.lower() not in ("ok", "good", "healthy", "n/a", ""):
         out.append(("low", "tls-health", th, "Review TLS configuration (cipher/protocol/chain)."))

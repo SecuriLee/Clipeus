@@ -70,7 +70,7 @@ SNAPSHOT_FIELDS = ("dns_status", "cname", "a_records", "ipv6", "ns_servers", "ns
                    "cert_sha256", "cert_issuer", "cert_not_before", "disposition",
                    "dangling_status", "dangling_class", "dangling_detail", "takeover_risk", "takeover_outcome",
                    "content_abuse", "ports", "risk_score", "risk_exposure", "asn", "cdn",
-                   "resource_takeover", "mx_dangling", "dmarc_rua_risk", "scanned_at")
+                   "resource_takeover", "mx_dangling", "dmarc_rua_risk", "tls_pq_kex", "scanned_at")
 
 # List-valued fields: compared as sets, so a resolver returning the same records in
 # another order is not a change.
@@ -135,7 +135,7 @@ def tier_of(rec: Dict[str, Any], elevated_exposure: int = 40) -> Optional[str]:
 # port, an unhealthy certificate), so its value is exactly what must be compared.
 FIELD_CHECK = {"ports": "ports", "cert_sha256": "tls", "cert_issuer": "tls", "cert_not_before": "tls",
                "ns_registration": "rdap", "resource_takeover": "resources", "mx_dangling": "mx",
-               "dmarc_rua_risk": "dmarc"}
+               "dmarc_rua_risk": "dmarc", "tls_pq_kex": "pq"}
 CHECK_NO_RESULT = ("not_run", "timeout", "error")
 # Snapshots from before 26.12.4 dropped these fields whenever their check found something,
 # so the stored value can be stale. The first run after the upgrade adopts the fresh value
@@ -168,6 +168,8 @@ def snapshot(rec: Dict[str, Any]) -> Dict[str, Any]:
         snap["ports"] = PORTS_CDN
     if rec.get("score_notes") not in (None, "", "N/A"):
         snap["score_notes"] = rec["score_notes"]    # explains risk changes; never compared
+    if "tls_pq_kex" in snap and rec.get("tls_pq_group") not in (None, "", "N/A"):
+        snap["tls_pq_group"] = rec["tls_pq_group"]  # explains a pq-kex change; never compared
     return snap
 
 
@@ -349,6 +351,15 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
     if changed("dmarc_rua_risk") and "unregistered(" in str(new.get("dmarc_rua_risk", "")):
         add("warning", "dmarc-report-domain", f"DMARC reports go to {new.get('dmarc_rua_risk')}",
             "dmarc_rua_risk", old.get("dmarc_rua_risk"), new.get("dmarc_rua_risk"))
+    if changed("tls_pq_kex"):
+        # Losing post-quantum key exchange is a configuration regression; gaining it is news
+        # but nothing to act on. Other moves (to or from N/A) follow serving changes above.
+        pq0, pq1 = old.get("tls_pq_kex"), new.get("tls_pq_kex")
+        if pq0 == "yes" and pq1 in ("no", "supported-not-preferred", "no-tls13"):
+            add("warning", "pq-kex-lost", f"post-quantum key exchange gone: {pq1} (group {new.get('tls_pq_group', 'N/A')})",
+                "tls_pq_kex", pq0, pq1)
+        elif pq1 == "yes":
+            add("info", "pq-kex-gained", f"post-quantum key exchange now offered (was {pq0})", "tls_pq_kex", pq0, pq1)
     was_dead = old.get("dns_status") != "OK" or (old.get("http_status") in ("0", 0, "N/A")
                                                 and old.get("https_status") in ("0", 0, "N/A"))
     now_up = new.get("dns_status") == "OK" and (new.get("http_status") not in ("0", 0, "N/A")

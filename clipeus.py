@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.5"
+__version__ = "26.12.6"
 
 import argparse
 import base64
@@ -748,6 +748,8 @@ class AuditRecord:
     tls_trust: str = "N/A"             # pass / self-signed / untrusted-chain / invalid
     tls_dates: str = "N/A"             # pass / expired / not-yet-valid
     tls_protocol: str = "N/A"          # pass / legacy(TLSv1.0) — lowest version accepted
+    tls_pq_kex: str = "N/A"            # yes / supported-not-preferred / no / no-tls13 / not_run / timeout / error
+    tls_pq_group: str = "N/A"          # key-exchange group a browser-like client got (X25519MLKEM768, X25519 ...)
     cert_defects: str = "None"         # every certificate defect, not just the first: expired;self-signed
     dangling_class: str = "N/A"        # see detect_dangling: nxdomain / no-web-records / dangling-cname ...
     takeover_target_missing: str = "N/A"     # Yes / No — the provider resource behind the CNAME is gone
@@ -1818,7 +1820,7 @@ def get_tls(host: str, ip: Optional[str] = None) -> Dict[str, str]:
            "cert_sans": "N/A", "cert_pem": "", "cert_key": "N/A", "cert_sig_alg": "N/A",
            "cert_sct_count": "N/A", "cert_revocation": "N/A",
            "handshake": "N/A", "hostname": "N/A", "trust": "N/A", "dates": "N/A",
-           "protocol": "N/A", "defects": "None"}
+           "protocol": "N/A", "defects": "None", "pq_kex": "N/A", "pq_group": "N/A"}
     # Connect to the address the audit resolved (with SNI = host), never via the system
     # resolver, so TLS results describe the same server as the DNS columns.
     addr = ip or host
@@ -1870,8 +1872,85 @@ def get_tls(host: str, ip: Optional[str] = None) -> Dict[str, str]:
     if found:
         out["min"], out["max"] = found[0], found[-1]
         out["protocol"] = "pass" if found[0] in ("TLSv1.2", "TLSv1.3") else f"legacy({found[0]})"
+        if not PQ_PROBE:
+            out["pq_kex"] = "not_run"
+        elif "TLSv1.3" in found:
+            out["pq_kex"], out["pq_group"] = probe_pq_kex(host, addr)
+        else:
+            out["pq_kex"] = "no-tls13"     # TLS 1.2 and older have no way to carry a PQ key exchange
     _summarise_tls(out)
     return out
+
+
+# Hybrid post-quantum key-exchange groups. They exist only in TLS 1.3 (as key-share
+# groups, not cipher suites), so a server without TLS 1.3 cannot offer one at all.
+PQ_GROUPS = ("X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024")
+# What a current browser offers: a hybrid key share first and a classical one beside it,
+# so the group the server picks is the one real clients get.
+PQ_BROWSER_GROUPS = "*X25519MLKEM768:*X25519:secp256r1:secp384r1"
+PQ_PROBE = True                     # --no-pq turns the probe off
+_S_CLIENT_GROUP = re.compile(r"Negotiated TLS1\.3 group:\s*(\S+)")
+# "X25519, 253 bits" or "ECDH, prime256v1, 256 bits": the curve, not the ECDH label.
+_S_CLIENT_TEMPKEY = re.compile(r"(?:Peer|Server) Temp Key:\s*(?:(?:EC)?DH,\s*)?([^,\s]+)")
+_S_CLIENT_PROTO = re.compile(r"^\s*Protocol\s*:\s*(\S+)", re.M)
+
+
+@lru_cache(maxsize=1)
+def _openssl_pq() -> Optional[str]:
+    """The openssl CLI when it can speak ML-KEM (OpenSSL 3.5+); else None. The stdlib ssl
+    module can neither choose nor read the key-exchange group, hence the CLI."""
+    exe = shutil.which("openssl")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "list", "-kem-algorithms"], capture_output=True, timeout=10).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return exe if b"MLKEM768" in out else None
+
+
+def parse_s_client_kex(text: str) -> Tuple[str, str]:
+    """(protocol, key-exchange group) from `openssl s_client` output; '' where absent."""
+    p = _S_CLIENT_PROTO.search(text)
+    g = _S_CLIENT_GROUP.search(text)
+    group = g.group(1) if g and g.group(1) != "<NULL>" else ""
+    if not group:
+        t = _S_CLIENT_TEMPKEY.search(text)
+        group = t.group(1) if t else ""
+    return (p.group(1) if p else ""), group
+
+
+def probe_pq_kex(host: str, addr: Optional[str] = None, timeout: float = 8.0) -> Tuple[str, str]:
+    """Does this server give a post-quantum hybrid key exchange to a modern client?
+    One browser-like handshake; when it lands on a classical group, a second one offering
+    only hybrid groups tells "not supported" from "supported but not preferred".
+    Returns (tls_pq_kex, tls_pq_group)."""
+    exe = _openssl_pq()
+    if not exe:
+        return "not_run", "N/A"
+    addr = addr or host
+    target = f"[{addr}]:{TLS_PORT}" if ":" in addr else f"{addr}:{TLS_PORT}"
+
+    def handshake(groups: str, *extra: str) -> Tuple[str, str]:
+        RL.wait()
+        p = subprocess.run([exe, "s_client", "-connect", target, "-servername", host, "-groups", groups, *extra],
+                           input=b"", capture_output=True, timeout=timeout)
+        return parse_s_client_kex((p.stdout + p.stderr).decode("utf-8", "ignore"))
+
+    try:
+        proto, group = handshake(PQ_BROWSER_GROUPS)
+        if not proto and not group:
+            return "error", "N/A"
+        if proto and proto != "TLSv1.3":
+            return "no-tls13", group or "N/A"
+        if "MLKEM" in group.upper():
+            return "yes", group
+        _, pq = handshake(":".join(PQ_GROUPS), "-tls1_3")
+        return ("supported-not-preferred" if "MLKEM" in pq.upper() else "no"), group or "N/A"
+    except subprocess.TimeoutExpired:
+        return "timeout", "N/A"
+    except OSError:
+        return "error", "N/A"
 
 
 def _summarise_tls(out: Dict[str, str]) -> None:
@@ -3236,6 +3315,17 @@ def score_parts(rec: AuditRecord) -> Dict[str, Any]:
             add("hygiene", 5, "Missing CAA")
     if rec.tls_min in ("TLSv1.0", "TLSv1.1"):
         add("hygiene", 20, f"Legacy TLS ({rec.tls_min})")
+    # Post-quantum readiness: traffic recorded today with a classical key exchange can be
+    # decrypted once a large quantum computer exists. Hybrid ML-KEM needs TLS 1.3. A future
+    # risk, so weighted below present-day gaps; heavier where credentials and sessions cross.
+    # TLS 1.2 still being accepted adds nothing: TLS 1.3 clients cannot be downgraded to it,
+    # and 1.2-only clients get a classical exchange from any server.
+    if rec.tls_pq_kex == "no-tls13":
+        add("hygiene", 5, "No TLS 1.3 (rules out post-quantum key exchange)")
+    elif rec.tls_pq_kex in ("no", "supported-not-preferred"):
+        login = rec.has_login_form == "Yes" or rec.is_login_page.startswith("Yes")
+        why = "post-quantum supported but not chosen" if rec.tls_pq_kex == "supported-not-preferred" else "no post-quantum hybrid"
+        add("hygiene", 4 if login else 2, f"Classical key exchange ({why}{', login page' if login else ''})")
     if responds and rec.tls_handshake != "N/A" and rec.tls_health != "Healthy":
         why = rec.cert_defects if rec.cert_defects != "None" else f"handshake {rec.tls_handshake}"
         add("hygiene", 15, f"TLS unhealthy ({why})")
@@ -3459,6 +3549,14 @@ def describe_checks(rec: AuditRecord, args: argparse.Namespace, port_list: List[
         st["tls"] = "not_applicable"
     else:
         st["tls"] = "passed" if rec.tls_health == "Healthy" else "failed"
+    if args.no_tls or getattr(args, "no_pq", False) or rec.tls_pq_kex == "not_run":
+        st["pq"] = "not_run"
+    elif rec.tls_pq_kex in ("timeout", "error"):
+        st["pq"] = rec.tls_pq_kex
+    elif rec.tls_pq_kex == "N/A":
+        st["pq"] = "not_applicable"
+    else:
+        st["pq"] = "passed" if rec.tls_pq_kex == "yes" else "failed"
     has_addr = rec.ip != "N/A" or rec.ipv6 != "N/A"
     st["http"] = "not_applicable" if not has_addr else ("passed" if responds else "failed")
     if mail_controls_apply(rec):
@@ -3582,6 +3680,7 @@ def load_dangling_candidate(domain: str, session: requests.Session, args: argpar
         rec.tls_handshake, rec.tls_hostname, rec.tls_trust = tls["handshake"], tls["hostname"], tls["trust"]
         rec.tls_dates, rec.tls_protocol, rec.cert_defects = tls["dates"], tls["protocol"], tls["defects"]
         rec.tls_min, rec.tls_max, rec.tls_cipher = tls["min"], tls["max"], tls["cipher"]
+        rec.tls_pq_kex, rec.tls_pq_group = tls["pq_kex"], tls["pq_group"]
         rec.cert_subject, rec.cert_issuer = tls["cert_subject"], tls["cert_issuer"]
         rec.cert_not_before, rec.cert_expiry = tls["cert_not_before"], tls["cert_expiry"]
         rec.cert_days_left, rec.cert_sha256 = tls["cert_days_left"], tls["cert_sha256"]
@@ -3763,6 +3862,7 @@ def process_domain(domain: str, session: requests.Session, args: argparse.Namesp
             rec.tls_handshake, rec.tls_hostname, rec.tls_trust = tls["handshake"], tls["hostname"], tls["trust"]
             rec.tls_dates, rec.tls_protocol, rec.cert_defects = tls["dates"], tls["protocol"], tls["defects"]
             rec.tls_min, rec.tls_max, rec.tls_cipher = tls["min"], tls["max"], tls["cipher"]
+            rec.tls_pq_kex, rec.tls_pq_group = tls["pq_kex"], tls["pq_group"]
             rec.cert_subject, rec.cert_issuer = tls["cert_subject"], tls["cert_issuer"]
             rec.cert_not_before, rec.cert_expiry = tls["cert_not_before"], tls["cert_expiry"]
             rec.cert_days_left, rec.cert_sha256 = tls["cert_days_left"], tls["cert_sha256"]
@@ -3997,6 +4097,10 @@ def classify_domain(rec: AuditRecord, approved_mx: List[str],
         issues.append(f"cert-{rec.tls_valid}")      # records written before cert_defects existed
     if rec.tls_min in ("TLSv1.0", "TLSv1.1"):
         issues.append(f"legacy-tls({rec.tls_min})")
+    if rec.tls_pq_kex == "no-tls13":
+        issues.append("no-tls13")
+    elif rec.tls_pq_kex in ("no", "supported-not-preferred"):
+        issues.append("no-pq-kex" + ("(TLSv1.2-on)" if rec.tls_min in ("TLSv1.0", "TLSv1.1", "TLSv1.2") else ""))
     if rec.cert_days_left not in ("N/A", "") and rec.cert_days_left.lstrip("-").isdigit() and int(rec.cert_days_left) < 21:
         issues.append(f"cert-expiring({rec.cert_days_left}d)")
     if rec.caa_records == "None" and responds:
@@ -4800,6 +4904,9 @@ def _tls_selftest(check) -> None:
             out = get_tls("localhost")
             check(out["handshake"] == "ok" and out["defects"] == want and out["health"] == "Degraded",
                   f"TLS local server: defects={out['defects']} (want {want})")
+            pq_ok = (("yes", "no", "supported-not-preferred") if _openssl_pq() else ("not_run",))
+            check(out["pq_kex"] in pq_ok and (out["pq_group"] != "N/A") == (out["pq_kex"] != "not_run"),
+                  f"TLS local server: post-quantum probe end to end ({out['pq_kex']} {out['pq_group']})")
         finally:
             globals()["TLS_PORT"] = saved
             stop.set()
@@ -5944,6 +6051,74 @@ def selftest() -> int:
         globals()["RDAP_BACKOFF"] = (2.0, 5.0)
         globals()["_RDAP_BOOTSTRAP"] = _saved_boot
 
+    # --- 26.12.6 post-quantum key exchange (openssl stubbed; no network)
+    _pq_hybrid = "Protocol: TLSv1.3\nNegotiated TLS1.3 group: X25519MLKEM768\n"
+    _pq_classic = "Peer Temp Key: X25519, 253 bits\nProtocol: TLSv1.3\n"
+    _pq_tls12 = "Peer Temp Key: ECDH, prime256v1, 256 bits\nProtocol: TLSv1.2\n"
+    _pq_fail = "ssl/tls alert handshake failure:SSL alert number 40\nNegotiated TLS1.3 group: <NULL>\n"
+    check(parse_s_client_kex(_pq_hybrid) == ("TLSv1.3", "X25519MLKEM768")
+          and parse_s_client_kex(_pq_classic) == ("TLSv1.3", "X25519")
+          and parse_s_client_kex(_pq_tls12) == ("TLSv1.2", "prime256v1")
+          and parse_s_client_kex(_pq_fail) == ("", ""),
+          "pq: s_client protocol and group parsed (hybrid, classical, TLS 1.2, failed)")
+    _saved_run, _saved_pq = subprocess.run, globals()["_openssl_pq"]
+
+    class _P:
+        def __init__(self, out):
+            self.stdout, self.stderr = out.encode(), b""
+
+    def _pq_case(browser: str, pq_only: str):
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append(cmd)
+            return _P(pq_only if "-tls1_3" in cmd else browser)
+        subprocess.run = fake
+        return probe_pq_kex("pq.example.com", "192.0.2.1"), calls
+    try:
+        globals()["_openssl_pq"] = lambda: "openssl"
+        (r_yes, c_yes), (r_no, _), (r_np, _), (r_12, _) = (
+            _pq_case(_pq_hybrid, ""), _pq_case(_pq_classic, _pq_fail),
+            _pq_case(_pq_classic, _pq_hybrid), _pq_case(_pq_tls12, _pq_fail))
+        check(r_yes == ("yes", "X25519MLKEM768") and len(c_yes) == 1
+              and "-servername" in c_yes[0] and "pq.example.com" in c_yes[0],
+              "pq: browser-like handshake landing on a hybrid group = yes, one handshake")
+        check(r_no == ("no", "X25519") and r_np == ("supported-not-preferred", "X25519") and r_12[0] == "no-tls13",
+              "pq: classical = no; hybrid only when forced = supported-not-preferred; TLS 1.2 answer = no-tls13")
+        check(_pq_case("", "")[0] == ("error", "N/A"), "pq: no handshake at all is an error, not 'no'")
+
+        def _boom(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1)
+        subprocess.run = _boom
+        check(probe_pq_kex("pq.example.com", "192.0.2.1")[0] == "timeout", "pq: timeout recorded as timeout")
+        globals()["_openssl_pq"] = lambda: None
+        check(probe_pq_kex("pq.example.com")[0] == "not_run", "pq: no ML-KEM-capable openssl = not_run, never 'no'")
+    finally:
+        subprocess.run, globals()["_openssl_pq"] = _saved_run, _saved_pq
+
+    def _pq_notes(kex, tmin, login="No"):
+        r = AuditRecord(domain="pq.example.com", tls_pq_kex=kex, tls_min=tmin, has_login_form=login)
+        return [n for n in score_risk(r)[1] if "key exchange" in n or "TLS 1.3" in n]
+    check(_pq_notes("yes", "TLSv1.2") == [] and _pq_notes("yes", "TLSv1.2", "Yes") == []
+          and _pq_notes("N/A", "N/A") == [] and _pq_notes("not_run", "TLSv1.2") == [],
+          "pq: no score when post-quantum is offered (TLS 1.2 on or not), not probed, or no TLS")
+    check(_pq_notes("no", "TLSv1.2") == ["Classical key exchange (no post-quantum hybrid) (+2)"]
+          and _pq_notes("no", "TLSv1.3") == _pq_notes("no", "TLSv1.2")
+          and _pq_notes("supported-not-preferred", "TLSv1.3", "Yes")
+          == ["Classical key exchange (post-quantum supported but not chosen, login page) (+4)"]
+          and _pq_notes("no-tls13", "TLSv1.2") == ["No TLS 1.3 (rules out post-quantum key exchange) (+5)"],
+          "pq: classical +2 whether or not TLS 1.2 is on, +4 on a login page; no TLS 1.3 +5")
+    import watch as _wpq
+    _pq_ev = lambda a, b: {e["kind"]: e["severity"] for e in _wpq.compare(
+        "pq.example.com", "elevated", {"tls_pq_kex": a}, {"tls_pq_kex": b, "tls_pq_group": "X25519"})}
+    check(_pq_ev("yes", "no") == {"pq-kex-lost": "warning"} and _pq_ev("no", "yes") == {"pq-kex-gained": "info"}
+          and _pq_ev("no", "no-tls13") == {} and _pq_ev("yes", "N/A") == {}
+          and not [e for e in _wpq.compare("pq.example.com", "high", {}, {"tls_pq_kex": "no"})],
+          "watch: losing post-quantum warns, gaining is info, first sighting is silent")
+    check("tls_pq_kex" not in _wpq.snapshot({"tls_pq_kex": "timeout", "checks": "pq=timeout"})
+          and _wpq.snapshot({"tls_pq_kex": "no", "tls_pq_group": "X25519", "checks": "pq=failed"})["tls_pq_group"] == "X25519",
+          "watch: a pq probe that did not finish is left out of the snapshot")
+
     print(f"selftest: {'ALL PASS' if ok else 'FAILURES'}", file=sys.stderr)
     return 0 if ok else 1
 
@@ -6631,6 +6806,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-axfr", action="store_true", help="Skip AXFR zone-transfer checks")
     p.add_argument("--no-tls", action="store_true",
                    help="Skip TLS/cert probing (much faster; for content-only passes)")
+    p.add_argument("--no-pq", action="store_true",
+                   help="Skip the post-quantum key-exchange probe (one or two extra TLS handshakes "
+                        "per host via the openssl CLI; needs OpenSSL 3.5+)")
     p.add_argument("--no-rdap", action="store_true",
                    help="Skip RDAP registration lookups (registrar/created/status)")
     p.add_argument("--no-whois", action="store_true",
@@ -6799,6 +6977,9 @@ def main() -> None:
         RESOLVER.lifetime = 12.0
         global _DNS_RETRIES
         _DNS_RETRIES = 2
+
+    global PQ_PROBE
+    PQ_PROBE = not getattr(args, "no_pq", False)
 
     try:
         brand_cfg, brand_path = brand_config.load(args.config)

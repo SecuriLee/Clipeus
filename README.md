@@ -196,6 +196,7 @@ python3 clipeus.py --input big.txt --output big.jsonl --format jsonl \
 | `--org-networks` | config `org_networks` | File of org CIDRs to tag as first-party (none ship in the code) |
 | `--geo` | off | Opt in to ip-api.com geo/ASN lookups — sends each resolved IP to a third party over plain HTTP; off keeps engagement IPs private (`asn`/`country`/`city` = N/A, no ASN-based CDN detection) |
 | `--no-axfr` | off | Skip AXFR zone-transfer checks |
+| `--no-pq` | off | Skip the post-quantum key-exchange probe (`tls_pq_kex` = `not_run`) |
 | `--no-rdap` | off | Skip RDAP registration lookups |
 | `--no-whois` | off | Skip the port-43 WHOIS fallback (used for `.ch` etc. where RDAP is empty) |
 | `--subs-file FILE` | — | Enumerate subdomains (subfinder + crt.sh + Censys) into FILE, then audit them |
@@ -229,7 +230,7 @@ and spotting off-policy domains. Each record gets:
   / `redirect-self` / `redirect-offsite` / `live` / `responding`. Finds dead and
   strangely-directed domains at a glance.
 - **`config_issues`** — a single actionable list per domain: `no-dns-resolution`,
-  `cert-hostname-mismatch`, `legacy-tls`, `spf-missing`, `dmarc-missing`,
+  `cert-hostname-mismatch`, `legacy-tls`, `no-tls13`, `no-pq-kex(TLSv1.2-on)`, `spf-missing`, `dmarc-missing`,
   `caa-missing`, `hsts-missing`, `independent-MX(...)`, `redirects-offsite(...)`,
   `dangling/takeover`, `axfr-open`, `cert-expiring(Nd)`, …
 - **`independent_mail` / `service_independent`** — domains running their own mail
@@ -605,6 +606,21 @@ Two independent modes:
   / `Failed`); `tls_valid` keeps one label (worst defect first), version range (1.0–1.3), **negotiated cipher**,
   cert subject/issuer, **not-before / expiry / days-left**, **SHA-256 fingerprint**
   (cert pivot), **SANs**, optional real **JARM**.
+- **Post-quantum key exchange** — `tls_pq_kex` answers "does a modern client get a
+  quantum-safe key exchange here?" Hybrid ML-KEM groups (`X25519MLKEM768` and kin) exist
+  only in TLS 1.3, as key-share groups rather than cipher suites, so TLS 1.2 can never carry
+  one. One browser-like handshake offers a hybrid key share beside a classical one; when the
+  server picks the classical group, a second handshake offering only hybrid groups separates
+  `supported-not-preferred` from `no`. Values: `yes`, `supported-not-preferred`, `no`,
+  `no-tls13` (TLS 1.2 or older at best), `not_run` (`--no-pq`, or no openssl CLI with ML-KEM,
+  i.e. OpenSSL 3.5+: never read as "no"), `timeout`, `error`. `tls_pq_group` is the group
+  the browser-like handshake got. Scored as hygiene, below present-day gaps since the risk
+  is future decryption of traffic recorded now: no TLS 1.3 +5; classical key exchange +2,
+  +4 on a login page (credentials and sessions are what is worth decrypting later).
+  TLS 1.2 still being accepted adds nothing when post-quantum is offered (TLS 1.3 clients
+  cannot be downgraded to it) nor when it is not (modern clients get a classical exchange
+  either way); `config_issues` still shows `no-pq-kex(TLSv1.2-on)`. The `pq` check in
+  `checks` records whether the probe ran.
 - **HTTP** — separate HTTP/HTTPS status, redirect quality + count, **latency**,
   title, `Server` / **X-Powered-By**, **Set-Cookie names**, **content-type**,
   **body SHA-256** (parked-page clustering), missing security headers, **CDN/WAF
@@ -832,8 +848,8 @@ so a record that is fixed and broken again is still seen.
 | Severity | Examples |
 |---|---|
 | critical | takeover risk rises; spam appears; a dead high-tier name starts serving; a new certificate on a high-tier name; an unregistered nameserver domain gets registered |
-| warning | a host starts dangling, or its dangling class changes, without a takeover risk (`became-dangling` / `dangling-changed`: a dead nameserver in a registered domain, a lame delegation, a cloud IP answering on nothing); CNAME, addresses, nameservers or open ports change; disposition or title changes on a high-tier host; risk score up by 20 or more |
-| info | risk cleared (and the DNS changes that come with the fix); a name re-labelled or found as `orphan-risk` (still resolves; its loss alerts as a dangling CNAME); content changes on elevated hosts; tier changes; a move inside the provider the name already uses |
+| warning | a host starts dangling, or its dangling class changes, without a takeover risk (`became-dangling` / `dangling-changed`: a dead nameserver in a registered domain, a lame delegation, a cloud IP answering on nothing); CNAME, addresses, nameservers or open ports change; a host that offered post-quantum key exchange stops (`pq-kex-lost`); disposition or title changes on a high-tier host; risk score up by 20 or more |
+| info | risk cleared (and the DNS changes that come with the fix); a name re-labelled or found as `orphan-risk` (still resolves; its loss alerts as a dangling CNAME); content changes on elevated hosts; post-quantum key exchange appears (`pq-kex-gained`); tier changes; a move inside the provider the name already uses |
 
 A field whose check did not run in either record (for example ports with `--ports none`)
 is not compared, so "not looked at" never reads as "gone"; nor is the output of a check
