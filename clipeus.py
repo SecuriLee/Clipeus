@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.7"
+__version__ = "26.12.8"
 
 import argparse
 import base64
@@ -6143,6 +6143,71 @@ def selftest() -> int:
     check(("warning", "disposition-changed") in [(e["severity"], e["kind"]) for e in _live],
           "watch: a serving host that vanishes from DNS still alerts (disposition)")
 
+    # --- 26.12.8 open issues, RESOLVED mail, weekly roll-up (mail stubbed; no network)
+    _hi = {"dns_status": "OK", "cname": "gone.azurewebsites.net", "disposition": "dangling", "dangling_status": "Yes",
+           "dangling_class": "dangling-cname", "takeover_risk": "Possibly", "takeover_outcome": "potentially-reclaimable",
+           "checks": "dns=passed"}
+    _orp = {"dns_status": "OK", "dangling_status": "Possibly", "dangling_class": "orphan-risk", "takeover_outcome": "none"}
+    _t0 = _dt.now(_tz.utc) - _td(days=1)
+    _st = {"hosts": {"h.example.com": {"tier": "high", "snapshot": _wpq.snapshot(_hi), "since": "2026-12-01T00:00:00Z"},
+                     "o.example.com": {"tier": "elevated", "snapshot": _orp, "since": "2026-12-01T00:00:00Z"}}}
+    check(_wpq.adopt_open_issues(_st, _t0) == 1 and "open" in _st["hosts"]["h.example.com"]
+          and "open" not in _st["hosts"]["o.example.com"] and _wpq.adopt_open_issues(_st, _t0) == 0,
+          "issues: on upgrade, high hosts get an open issue (orphan-risk does not), once")
+    _id0 = _st["hosts"]["h.example.com"]["open"]["id"]
+    _st["hosts"]["n.example.com"] = {"tier": "elevated", "snapshot": {"dns_status": "OK", "dangling_status": "No"},
+                                     "since": "2026-12-02T00:00:00Z"}
+    _ev = [{"host": "n.example.com", "tier": "elevated", "severity": "warning", "kind": "became-dangling",
+            "detail": "now dangling: lame-delegation", "field": "", "before": None, "after": None}]
+    _wpq._merge_results(_st, [], [], _ev, lambda m: None, _t0, 40, 7, 300)
+    _id1 = _ev[0].get("issue_id", "")
+    _ev2 = [dict(_ev[0], kind="address-changed")]
+    _wpq._merge_results(_st, [], [], _ev2, lambda m: None, _t0 + _td(hours=1), 40, 7, 300)
+    check(_id1.startswith("CLP-") and _ev2[0].get("issue_id") == _id1 and _id1 != _id0
+          and _st["hosts"]["n.example.com"]["open"]["kind"] == "address-changed",
+          "issues: an alert opens one issue per host; later alerts carry the same id")
+    _ev3 = []
+    _wpq._merge_results(_st, [("h.example.com", dict(_gn, domain="h.example.com"))], [], _ev3, lambda m: None,
+                        _t0 + _td(hours=2), 40, 7, 300)
+    _res = [e for e in _ev3 if e["kind"] == "resolved"]
+    check(len(_res) == 1 and _res[0]["issue_id"] == _id0 and "no longer exists" in _res[0]["detail"]
+          and "open" not in _st["hosts"]["h.example.com"]
+          and _st["closed_log"][-1]["id"] == _id0 and _st["closed_log"][-1]["status"] == "resolved",
+          "issues: a cleared host closes its issue with the same id and a reason")
+    _sent = []
+    _saved_send = _wpq.send_email
+    try:
+        _wpq.send_email = lambda conf, to, subject, text, events, timeout=30, body=None: _sent.append(
+            (subject, text, body))
+        _al = {"email": {"to": ["a@example.com"], "smtp_host": "mx.example.com", "subject_prefix": "[W]"},
+               "retry_waits": [], "outbox": "", "log": ""}
+        _wpq.dispatch(_ev3, _al, lambda m: None)
+        check(len(_sent) == 1 and _sent[0][0] == "[W] RESOLVED: 1 issue(s)" and _id0 in _sent[0][1],
+              "issues: the fix is mailed once as RESOLVED, with the issue id")
+        _sent.clear()
+        _wpq.dispatch(_ev3, {**_al, "email": {**_al["email"], "resolved": False}}, lambda m: None)
+        check(_sent == [], "issues: alerts.email.resolved false turns the RESOLVED mail off")
+        _sp = os.path.join(tempfile.mkdtemp(), "state.json")
+        _wpq.save_state(_sp, _st)
+        _ra = argparse.Namespace(watch_state=_sp)
+        _rc = _wpq.rollup(_ra, {"email": _al["email"], "retry_waits": []}, lambda m: None)
+        _subj, _, _body = _sent[-1]
+        check(_rc == 0 and "Weekly roll-up" in _subj and "1 open issue(s)" in _body and "(first roll-up)" in _body
+              and f"{_id1}  n.example.com  [elevated]" in _body and f"{_id0}|h.example.com|resolved|" in _body
+              and "BEGIN CLIPEUS ROLLUP TABLE" in _body and "o.example.com" not in _body
+              and _wpq.load_state(_sp).get("last_rollup"),
+              "roll-up: open issues, resolved since last, a parseable table; last_rollup recorded")
+        _wpq.rollup(_ra, {"email": _al["email"], "retry_waits": []}, lambda m: None)
+        _b2 = _sent[-1][2]
+        check("0 resolved since" in _b2 and f"{_id1}|n.example.com|open|" in _b2 and "NEW" not in _b2,
+              "roll-up: the next one covers only what changed since, open issues stay listed")
+        _rc = _wpq.rollup(_ra, {"email": _al["email"], "rollup": False}, lambda m: None)
+        check(_rc == 0 and len(_sent) == 2, "roll-up: alerts.rollup false sends nothing")
+    finally:
+        _wpq.send_email = _saved_send
+    check("  issue: CLP-" in _wpq.email_body("x", [dict(_ev2[0])]),
+          "issues: the alert mail names the issue id")
+
     print(f"selftest: {'ALL PASS' if ok else 'FAILURES'}", file=sys.stderr)
     return 0 if ok else 1
 
@@ -6887,6 +6952,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Lowest severity sent to webhooks/email (default warning; the log gets all)")
     w.add_argument("--alert-test", action="store_true",
                    help="Send one test alert through every configured sink and exit")
+    w.add_argument("--watch-rollup", action="store_true",
+                   help="Email the roll-up of --watch-state (open issues; opened, resolved and retired "
+                        "since the last roll-up) and exit; run it weekly from a timer")
     p.add_argument("--no-ct", action="store_true",
                    help="Disable crt.sh certificate-transparency enumeration")
     p.add_argument("--ct-source", choices=("web", "db"), default="web",
@@ -7097,6 +7165,13 @@ def main() -> None:
     org_networks = load_networks(args.org_networks, brand_cfg.get("org_networks"))
 
     # Watch mode: re-audit the higher-risk hosts of earlier audits, alert on change.
+    if args.watch_rollup:
+        import watch
+        try:
+            rc = watch.rollup(args, brand_cfg.get("alerts", {}), log)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"error: watch roll-up: {exc}")
+        sys.exit(rc)
     if args.watch or args.watch_state or args.alert_test:
         import watch
         signal.signal(signal.SIGINT, lambda *_: STOP.set())

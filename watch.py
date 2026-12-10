@@ -39,6 +39,7 @@ the variable named by url_env. A password or URL in the config file is an error.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -564,7 +565,8 @@ def summary_text(events: List[Dict[str, Any]], label: str) -> str:
     worst = max((e["severity"] for e in events), key=lambda s: _SEV[s], default="info")
     lines = [f"Clipeus watch{(' ' + label) if label else ''}: {len(events)} change(s), worst {worst}"]
     for e in sorted(events, key=lambda e: (-_SEV[e["severity"]], e["host"])):
-        lines.append(f"[{e['severity']}] {e['host']} ({e['tier']}): {e['kind']} — {e['detail']}")
+        lines.append(f"[{e['severity']}] {e['host']} ({e['tier']}): {e['kind']} — {e['detail']}"
+                     + (f" [{e['issue_id']}]" if e.get("issue_id") else ""))
     return "\n".join(lines)
 
 
@@ -593,6 +595,8 @@ def email_body(text: str, events: List[Dict[str, Any]]) -> str:
     out = [text, "", "Details", "======="]
     for e in sorted(events, key=lambda e: (-_SEV[e["severity"]], e["host"])):
         out += ["", f"{e['host']}  [{e['severity']}, {e['tier']} tier]", f"  {e['kind']}: {e['detail']}"]
+        if e.get("issue_id"):
+            out.append(f"  issue: {e['issue_id']}" + (f" (opened {e['opened']})" if e.get("opened") else ""))
         if e.get("field") and (e.get("before") is not None or e.get("after") is not None):
             out += [f"  {e['field']} before: {e.get('before')}", f"  {e['field']} after:  {e.get('after')}"]
         if e.get("reasons"):
@@ -602,7 +606,7 @@ def email_body(text: str, events: List[Dict[str, Any]]) -> str:
 
 
 _SEV_STYLE = {"critical": ("#ffffff", "#b42318"), "warning": ("#3d2a00", "#f5b83d"),
-              "info": ("#344054", "#e4e7ec")}
+              "info": ("#344054", "#e4e7ec"), "resolved": ("#ffffff", "#067647")}
 
 
 def _list_delta(before: Any, after: Any) -> str:
@@ -648,7 +652,10 @@ def email_html(text: str, events: List[Dict[str, Any]]) -> str:
                    f'</td></tr>')
         for e in hev:
             row = [f'<tr><td style="padding:10px 16px;border-bottom:1px solid #f2f4f7">',
-                   f'{badge(e["severity"])} <span style="font-weight:600;font-size:13px">{h(e["kind"])}</span>',
+                   f'{badge("resolved" if e["kind"] == "resolved" else e["severity"])} '
+                   f'<span style="font-weight:600;font-size:13px">{h(e["kind"])}</span>'
+                   + (f' <span style="color:#667085;font-size:12px">{h(e["issue_id"])}</span>'
+                      if e.get("issue_id") else ""),
                    f'<div style="margin-top:4px;font-size:13px;color:#344054;word-break:break-word">'
                    f'{h(str(e["detail"]))}</div>']
             if e.get("field") and (e.get("before") is not None or e.get("after") is not None):
@@ -696,7 +703,8 @@ class _VerifiedSMTPSSL(smtplib.SMTP_SSL):
 
 
 def send_email(conf: Dict[str, Any], to: List[str], subject: str, text: str,
-               events: List[Dict[str, Any]], timeout: float = 30) -> None:
+               events: List[Dict[str, Any]], timeout: float = 30, body: Optional[str] = None) -> None:
+    """`body` given: sent as is, plain text only (the roll-up); else built from the events."""
     host = conf.get("smtp_host")
     if not host or not to:
         raise ValueError("email needs smtp_host and at least one recipient")
@@ -708,8 +716,8 @@ def send_email(conf: Dict[str, Any], to: List[str], subject: str, text: str,
     msg["Date"] = formatdate(localtime=True)          # RFC 5322 requires Date; filters penalise its absence
     msg["Message-ID"] = make_msgid(domain=str(msg["From"]).rsplit("@", 1)[-1].strip("> ") or None)
     msg["To"] = ", ".join(to)
-    msg.set_content(email_body(text, events))
-    if conf.get("format", "html") != "text":   # plain text stays as the first part
+    msg.set_content(body if body is not None else email_body(text, events))
+    if body is None and conf.get("format", "html") != "text":   # plain text stays as the first part
         msg.add_alternative(email_html(text, events), subtype="html")
     ctx = ssl.create_default_context()
     # smtp_connect: the address to dial when it differs from the certificate's name
@@ -802,8 +810,10 @@ def _flush_outbox_unlocked(path: str, alerts: Dict[str, Any], log: Callable[[str
     for item in box:
         try:
             if item["sink"] == "email":
+                delayed = f"Delayed: first attempted {item['time']}\n\n"
                 send_email(alerts.get("email") or {}, item["to"], item["subject"] + " (delayed)",
-                           f"Delayed: first attempted {item['time']}\n\n" + item["text"], item["events"])
+                           delayed + item["text"], item["events"],
+                           body=(delayed + item["body"]) if item.get("body") else None)
             else:
                 hook = next((h for h in alerts.get("webhooks", []) if h.get("id") == item["sink"]), None)
                 if hook is None:
@@ -838,7 +848,7 @@ def dispatch(events: List[Dict[str, Any]], alerts: Dict[str, Any], log: Callable
     floor = _SEV.get(alerts.get("min_severity", "warning"), 1)
     loud = [e for e in events if _SEV[e["severity"]] >= floor]
     if not loud:
-        return 0
+        return _send_resolved(events, alerts, log, label, waits, stamp)
     text = summary_text(loud, label)
     for hook in alerts.get("webhooks", []):
         try:
@@ -863,7 +873,31 @@ def dispatch(events: List[Dict[str, Any]], alerts: Dict[str, Any], log: Callable
             if alerts.get("outbox"):
                 _outbox_add(alerts["outbox"], {"time": stamp, "sink": "email", "to": list(email["to"]),
                                                "subject": subject, "text": text, "events": loud})
-    return failed
+    return failed + _send_resolved(events, alerts, log, label, waits, stamp)
+
+
+def _send_resolved(events: List[Dict[str, Any]], alerts: Dict[str, Any], log: Callable[[str], None],
+                   label: str, waits: List[int], stamp: str) -> int:
+    """One RESOLVED mail closing the issues earlier alerts opened (alerts.email.resolved,
+    default on). Returns 1 when it could not be delivered (queued in the outbox)."""
+    done = [e for e in events if e["kind"] == "resolved"]
+    email = alerts.get("email") or {}
+    if not done or not email.get("to") or not email.get("resolved", True):
+        return 0
+    text = "\n".join([f"Clipeus watch{(' ' + label) if label else ''}: {len(done)} issue(s) resolved"]
+                     + [f"[resolved] {e['host']}: {e['detail']} [{e['issue_id']}, opened {e['opened']}]"
+                        for e in sorted(done, key=lambda e: e["host"])])
+    subject = f"{email.get('subject_prefix', '[Clipeus watch]')} RESOLVED: {len(done)} issue(s)"
+    try:
+        _deliver(lambda: send_email(email, list(email["to"]), subject, text, done), waits, log, "email")
+        log(f"[watch] resolved mail sent ({len(done)} issue(s))")
+        return 0
+    except Exception as exc:
+        log(f"[watch] resolved mail FAILED: {type(exc).__name__}: {exc}")
+        if alerts.get("outbox"):
+            _outbox_add(alerts["outbox"], {"time": stamp, "sink": "email", "to": list(email["to"]),
+                                           "subject": subject, "text": text, "events": done})
+        return 1
 
 
 def merge_alert_config(cfg_alerts: Dict[str, Any], args: Any, state_path: str) -> Dict[str, Any]:
@@ -994,7 +1028,8 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
     with locked(state_path):
         st = load_state(state_path)      # another run may have saved while we audited
         retired = _merge_results(st, results, timed_out, events, log, now, elevated_exposure,
-                                 keep_days, host_timeout)
+                                 keep_days, host_timeout,
+                                 floor=_SEV.get(alerts.get("min_severity", "warning"), 1))
         st["last_run"] = {"at": _iso(now), "tiers": list(want), "checked": len(due), "events": len(events)}
         save_state(state_path, st)
 
@@ -1013,10 +1048,13 @@ def run(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None],
 
 def _merge_results(st: Dict[str, Any], results: List[Tuple[str, Any]], timed_out: List[str],
                    events: List[Dict[str, Any]], log: Callable[[str], None], now: datetime,
-                   elevated_exposure: int, keep_days: int, host_timeout: int) -> List[str]:
+                   elevated_exposure: int, keep_days: int, host_timeout: int, floor: int = 1) -> List[str]:
     """Fold one run's audit results into the state (under the state lock). Each host is
     compared with the newest snapshot, so a host another run checked meanwhile is not
-    alerted twice; a host removed meanwhile is skipped. Returns the hosts retired."""
+    alerted twice; a host removed meanwhile is skipped. Tracks open issues: an alert that
+    reaches `floor` opens one per host, and it is resolved when the host no longer meets a
+    watch tier or its takeover/dangling risk clears. Returns the hosts retired."""
+    adopt_open_issues(st, now)
     for host in timed_out:
         entry = st["hosts"].get(host)
         if entry is None:
@@ -1050,8 +1088,11 @@ def _merge_results(st: Dict[str, Any], results: List[Tuple[str, Any]], timed_out
         if took:
             log(f"[watch] {host}: adopted {','.join(took)} without comparing (snapshot from before 26.12.4)")
         old_tier = entry.get("tier")
+        first = len(events)
         events += compare(host, old_tier, entry.get("snapshot", {}), new)
         t = tier_of(rec, elevated_exposure)
+        if entry.get("open") and (t is None or any(e["kind"] == "risk-cleared" for e in events[first:])):
+            _resolve_issue(st, host, entry, now, _now_words(new), old_tier or "", events)
         if t:
             entry["tier"], entry["cleared_at"] = t, ""
             if t != old_tier:
@@ -1065,5 +1106,166 @@ def _merge_results(st: Dict[str, Any], results: List[Tuple[str, Any]], timed_out
         entry["snapshot"], entry["last_checked"] = new, _iso(now)
     retired = [h for h, v in st["hosts"].items() if v.get("tier") == "retired"]
     for h in retired:
-        del st["hosts"][h]
+        entry = st["hosts"].pop(h)
+        _resolve_issue(st, h, entry, now, "left the watch list", "retired", events)
+        _log_closed(st, now, {"id": "", "host": h, "opened": entry.get("since", ""), "resolved": _iso(now),
+                              "status": "retired", "issue": "", "last": "",
+                              "reason": f"no watch criteria met for {keep_days} days"})
+        events.append({"host": h, "tier": "retired", "severity": "info", "kind": "retired",
+                       "detail": f"no longer watched: no watch criteria met for {keep_days} days",
+                       "field": "", "before": None, "after": None})
+    for e in events:
+        entry = st["hosts"].get(e["host"])
+        if entry is not None and _SEV.get(e["severity"], 0) >= floor and e["kind"] not in CLOSING_KINDS:
+            e["issue_id"] = _open_issue(entry, e, now)
     return retired
+
+
+# ---------------------------------------------------------------- open issues and roll-up
+# An alert opens an issue for its host (one per host at a time, with a stable id that every
+# later alert, the RESOLVED mail and each roll-up repeat), so a reader of the mailbox (a
+# person or an agent) can pair what was raised with what was fixed.
+CLOSING_KINDS = ("resolved", "retired", "risk-cleared", "record-removed")
+CLOSED_LOG_DAYS = 90
+OPEN_ISSUES_VERSION = 1
+
+
+def issue_id(host: str, since: str) -> str:
+    return "CLP-" + hashlib.sha256(f"{host}|{since}".encode()).hexdigest()[:6]
+
+
+def _open_issue(entry: Dict[str, Any], e: Dict[str, Any], now: datetime) -> str:
+    op = entry.get("open")
+    if not op:
+        op = entry["open"] = {"id": issue_id(e["host"], _iso(now)), "since": _iso(now), "first_kind": e["kind"]}
+    op.update({"kind": e["kind"], "detail": str(e["detail"])[:300], "severity": e["severity"], "last": _iso(now)})
+    return op["id"]
+
+
+def _now_words(new: Dict[str, Any]) -> str:
+    if new.get("dns_status") == "NXDOMAIN" and new.get("dangling_status") not in ("Yes", "Possibly"):
+        return "the name no longer exists in DNS"
+    return (f"now {new.get('disposition', 'N/A')}, dangling {new.get('dangling_class', 'N/A')}, "
+            f"takeover {new.get('takeover_outcome', 'N/A')}")
+
+
+def _log_closed(st: Dict[str, Any], now: datetime, row: Dict[str, Any]) -> None:
+    cutoff = now - timedelta(days=CLOSED_LOG_DAYS)
+    st["closed_log"] = [r for r in st.get("closed_log", []) if (_parse(r.get("resolved", "")) or now) >= cutoff]
+    st["closed_log"].append(row)
+
+
+def _resolve_issue(st: Dict[str, Any], host: str, entry: Dict[str, Any], now: datetime, reason: str,
+                   tier: str, events: List[Dict[str, Any]]) -> None:
+    op = entry.pop("open", None)
+    if not op:
+        return
+    events.append({"host": host, "tier": tier, "severity": "info", "kind": "resolved",
+                   "detail": f"{op.get('first_kind')} cleared: {reason}", "issue_id": op["id"],
+                   "opened": op["since"][:10], "field": "", "before": None, "after": None})
+    _log_closed(st, now, {"id": op["id"], "host": host, "opened": op["since"], "resolved": _iso(now),
+                          "status": "resolved", "issue": op.get("first_kind", ""), "last": op.get("kind", ""),
+                          "reason": reason})
+
+
+def adopt_open_issues(st: Dict[str, Any], now: datetime) -> int:
+    """Once per state file: open an issue for each host earlier versions would have alerted
+    on (high tier; elevated and dangling, except orphan-risk, which is never mailed), so a
+    fix made after the upgrade still gets its RESOLVED mail. Returns the issues opened."""
+    if int(st.get("open_v", 0)) >= OPEN_ISSUES_VERSION:
+        return 0
+    n = 0
+    for host, entry in st["hosts"].items():
+        snap = entry.get("snapshot", {})
+        dangling = snap.get("dangling_status") in ("Yes", "Possibly") and snap.get("dangling_class") != "orphan-risk"
+        if entry.get("open") or not (entry.get("tier") == "high" or (entry.get("tier") == "elevated" and dangling)):
+            continue
+        since = entry.get("since") or _iso(now)
+        entry["open"] = {"id": issue_id(host, since), "since": since, "first_kind": f"watched-{entry['tier']}",
+                         "kind": f"watched-{entry['tier']}", "severity": "warning", "last": _iso(now),
+                         "detail": f"takeover {snap.get('takeover_outcome', 'N/A')}, "
+                                   f"dangling {snap.get('dangling_class', 'N/A')}"}
+        n += 1
+    st["open_v"] = OPEN_ISSUES_VERSION
+    return n
+
+
+def _cell(v: Any) -> str:
+    return str(v if v not in (None, "") else "-").replace("|", "/").replace("\n", " ")
+
+
+def rollup_text(st: Dict[str, Any], now: datetime, label: str = "") -> str:
+    """The roll-up: every open issue, what was opened, resolved and retired since the last
+    roll-up, and the same as a pipe-separated table for a program to read."""
+    since = _parse(st.get("last_rollup", ""))
+    after = lambda ts: since is None or (_parse(ts or "") or now) > since   # noqa: E731
+    open_ = sorted(((h, e) for h, e in st["hosts"].items() if e.get("open")),
+                   key=lambda he: ({"high": 0}.get(he[1].get("tier"), 1), he[1]["open"]["since"], he[0]))
+    closed = sorted((r for r in st.get("closed_log", []) if after(r.get("resolved"))),
+                    key=lambda r: (r["status"], r["resolved"], r["host"]))
+    resolved = [r for r in closed if r["status"] == "resolved"]
+    retired = [r for r in closed if r["status"] == "retired"]
+    new = [he for he in open_ if after(he[1]["open"]["since"])]
+    tiers = {t: sum(1 for e in st["hosts"].values() if e.get("tier") == t) for t in ("high", "elevated")}
+    period = f"since {since.strftime('%Y-%m-%d %H:%M')} UTC" if since else "(first roll-up)"
+    out = [f"Clipeus watch roll-up{(' ' + label) if label else ''}: {len(open_)} open issue(s), "
+           f"{len(new)} new, {len(resolved)} resolved {period}",
+           f"Watched: {tiers['high']} high, {tiers['elevated']} elevated host(s). Generated "
+           f"{now.strftime('%Y-%m-%d %H:%M')} UTC.",
+           "A host not listed under Open has no open issue. Issue ids match the alert and RESOLVED mails.",
+           "", f"Open ({len(open_)})", "----"]
+    for h, e in open_:
+        op = e["open"]
+        out += [f"{op['id']}  {h}  [{e.get('tier')}]  open since {op['since'][:10]}"
+                + ("  NEW" if after(op["since"]) else ""),
+                f"    latest: {op.get('kind')} — {op.get('detail')}"]
+    out += ["", f"Resolved {period} ({len(resolved)})", "--------"]
+    out += [f"{r['id']}  {r['host']}  resolved {r['resolved'][:10]} (opened {r['opened'][:10]}): {r['reason']}"
+            for r in resolved] or ["(none)"]
+    out += ["", f"Retired from watch {period} ({len(retired)})", "------------------"]
+    out += [f"{r['host']}  retired {r['resolved'][:10]}" for r in retired] or ["(none)"]
+    out += ["", "BEGIN CLIPEUS ROLLUP TABLE", "issue_id|host|status|tier|opened|resolved|issue"]
+    for h, e in open_:
+        op = e["open"]
+        out.append("|".join(_cell(x) for x in (op["id"], h, "new" if after(op["since"]) else "open", e.get("tier"),
+                                                op["since"][:10], "", f"{op.get('kind')}: {op.get('detail')}")))
+    for r in closed:
+        out.append("|".join(_cell(x) for x in (r["id"], r["host"], r["status"], "", r["opened"][:10],
+                                                r["resolved"][:10], r.get("reason"))))
+    out += ["END CLIPEUS ROLLUP TABLE", "", "--", "Sent by Clipeus watch mode (weekly roll-up)."]
+    return "\n".join(out)
+
+
+def rollup(args: Any, alerts_cfg: Dict[str, Any], log: Callable[[str], None]) -> int:
+    """Send the roll-up for --watch-state. 0 sent (or switched off), 5 not delivered."""
+    if not args.watch_state:
+        raise ValueError("--watch-rollup needs --watch-state")
+    alerts = merge_alert_config(alerts_cfg, args, args.watch_state)
+    email = alerts.get("email") or {}
+    if alerts.get("rollup", True) is False or not email.get("to"):
+        log("[watch] roll-up: switched off (alerts.rollup false) or no email recipients")
+        return 0
+    now = _now()
+    with locked(args.watch_state):
+        st = load_state(args.watch_state)
+        if adopt_open_issues(st, now):
+            save_state(args.watch_state, st)
+        body = rollup_text(st, now, getattr(args, "rollup_label", "") or "")
+    first = body.splitlines()[0]
+    subject = f"{email.get('subject_prefix', '[Clipeus watch]')} Weekly roll-up {now.strftime('%G-W%V')}: " \
+              f"{first.split(': ', 1)[1].split(' resolved')[0]} resolved"
+    try:
+        _deliver(lambda: send_email(email, list(email["to"]), subject, first, [], body=body),
+                 [int(w) for w in alerts.get("retry_waits", [60, 180])], log, "roll-up")
+    except Exception as exc:
+        log(f"[watch] roll-up FAILED: {type(exc).__name__}: {exc}")
+        if alerts.get("outbox"):
+            _outbox_add(alerts["outbox"], {"time": _iso(now), "sink": "email", "to": list(email["to"]),
+                                           "subject": subject, "text": first, "events": [], "body": body})
+        return 5
+    with locked(args.watch_state):
+        st = load_state(args.watch_state)
+        st["last_rollup"] = _iso(now)
+        save_state(args.watch_state, st)
+    log(f"[watch] roll-up sent: {first}")
+    return 0

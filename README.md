@@ -910,6 +910,31 @@ event per line) always gets every event; webhooks and email get events at or abo
 }
 ```
 
+**Open issues, RESOLVED mail and the weekly roll-up.** Alerts report what went wrong; these
+close the loop, so whoever reads the mailbox (a person, or an agent summarising it) learns
+what was fixed as well.
+
+- An alert at or above `min_severity` opens an **issue** for its host, with a stable id
+  (`CLP-3f9a2c`). Later alerts for the host carry the same id; one issue per host at a time.
+- When the host no longer meets a watch tier, or its takeover/dangling risk clears, the issue
+  is closed and one **RESOLVED** mail per run lists what was closed, with the id, when it was
+  opened and the host's state now (`dangling-cname cleared: the name no longer exists in DNS`).
+  `"resolved": false` in `alerts.email` turns it off. Fixes on hosts that never alerted stay quiet.
+- `--watch-rollup` mails the **roll-up** of a state file: every open issue, what was opened,
+  resolved and retired since the last roll-up, and the same as a pipe-separated table between
+  `BEGIN CLIPEUS ROLLUP TABLE` and `END CLIPEUS ROLLUP TABLE`
+  (`issue_id|host|status|tier|opened|resolved|issue`, status `new`, `open`, `resolved` or
+  `retired`). A host not listed as open has no open issue, so a reader that misses a mail can
+  still rely on the latest roll-up. Run it weekly from a timer; `"rollup": false` in `alerts`
+  turns it off.
+- On upgrade, each high-tier host, and each elevated host that dangles (except `orphan-risk`,
+  which is never mailed), gets an open issue once, so fixes made after the upgrade are announced.
+  Closed issues are kept in the state for 90 days.
+
+```
+clipeus --config brand.json --watch-state out/watch.json --watch-rollup   # e.g. Mondays 07:00
+```
+
 Temporary failures (greylisting, a busy relay, webhook 429/5xx) are retried after 60 and
 180 seconds (`retry_waits`). What still fails is kept in `<state>.outbox.json` and re-sent
 at the start of the next run, marked as delayed.
