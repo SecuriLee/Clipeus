@@ -52,7 +52,8 @@ def verdict(name: str, use_whois: bool) -> dict:
         lapsed = (C.lapsed_cname_domain(name, bits["chain"], use_whois=use_whois)
                   if cls == "dangling-cname" else "")
         risk, rdetail = C.detect_takeover(bits["chain"], "")
-        tk = C.assess_takeover(name, bits["chain"], risk, rdetail, ns_ev, lapsed=lapsed)
+        tk = C.assess_takeover(name, bits["chain"], risk, rdetail, ns_ev, lapsed=lapsed,
+                               dead_ns=C.dead_delegation_ns(cls, status, detail, ns_ev))
     except Exception as exc:          # one bad name never stops the sweep
         return {"domain": name, "error": f"{type(exc).__name__}: {exc}"[:200]}
     return {"domain": name, "dns_status": rec.dns_status, "cname": rec.cname,

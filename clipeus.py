@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.8"
+__version__ = "26.12.9"
 
 import argparse
 import base64
@@ -1563,6 +1563,13 @@ def detect_dangling(domain: str, chain: List[str], ns: List[str], has_resolution
                 pass
         if unresolved and len(unresolved) == len(delegation):
             return "Yes", f"All NS unresolvable: {','.join(unresolved)}", "dangling-delegation"
+        failed = not has_resolution and dns_status in ("SERVFAIL", "TIMEOUT", "ERROR")
+        if unresolved and failed:
+            # The servers that exist do not answer for the zone either: the domain resolves
+            # to nothing, as dead as if every nameserver were gone.
+            rest = [n for n in delegation if n not in unresolved]
+            return ("Yes", f"Some NS unresolvable: {','.join(unresolved)}; the others ({','.join(rest)}) "
+                    f"do not answer for {domain}", "dangling-delegation")
         if unresolved:
             return "Possibly", f"Some NS unresolvable: {','.join(unresolved)}", "dangling-delegation"
         if not has_resolution and dns_status in ("SERVFAIL", "TIMEOUT", "ERROR"):
@@ -1709,9 +1716,58 @@ def name_policy(target: str) -> str:
                                         key=len, default=""), "unknown")
 
 
+# DNS hosts where a zone its owner deleted can be created again by someone else, so a
+# delegation they no longer serve (lame) is a takeover route. Matched as a substring of
+# the nameserver name. Policies:
+#   open    any customer can add any domain not held by another account, no proof asked
+#   pool    nameservers come from a large pool: creating zones until one lands on the
+#           delegated servers works (documented; takes effort)
+#   shared  shared-hosting nameservers: a customer adding the domain to an account makes
+#           it live; whether ownership is checked is not established
+# Extend or override with the tuning key dns_host_policy: {"fragment": ["Name", "policy"]}.
+DNS_HOST_POLICY: Dict[str, Tuple[str, str]] = {
+    "digitalocean.com": ("DigitalOcean", "open"),
+    "linode.com": ("Linode", "open"),
+    "awsdns-": ("AWS Route 53", "pool"),
+    "googledomains.com": ("Google Cloud DNS", "pool"),
+    "azure-dns.": ("Azure DNS", "pool"),
+    "hostgator.": ("HostGator", "shared"),
+}
+DNS_HOST_POLICY.update({k: (str(v[0]), str(v[1])) for k, v in _tune("dns_host_policy", {}).items()
+                        if isinstance(v, (list, tuple)) and len(v) == 2 and v[1] in ("open", "pool", "shared")})
+_DNS_HOST_OUTCOME = {"open": ("claimable-by-policy", "Yes", "High", "any customer can add the zone"),
+                     "pool": ("potentially-reclaimable", "Possibly", "Medium",
+                              "nameservers are assigned from a pool; re-creating the zone on them takes repeated attempts"),
+                     "shared": ("potentially-reclaimable", "Possibly", "Low",
+                                "shared hosting; whether the host checks ownership is not established")}
+
+
+def dns_host_of(nameserver: str) -> Optional[Tuple[str, str]]:
+    """(provider, policy) when a nameserver belongs to a DNS host in DNS_HOST_POLICY."""
+    n = nameserver.lower().rstrip(".")
+    key = max((k for k in DNS_HOST_POLICY if k in n), key=len, default="")
+    return DNS_HOST_POLICY[key] if key else None
+
+
+def dead_delegation_ns(cls: str, status: str, detail: str, ns_ev: Optional[Dict[str, Any]]) -> List[str]:
+    """The delegated nameservers that exist but do not serve the zone, for a lame delegation
+    or a dangling one whose remaining servers do not answer either; else []."""
+    if cls == "lame-delegation":
+        m = re.match(r"Lame delegation: (\S+) do not answer", detail)
+    elif cls == "dangling-delegation" and status == "Yes":
+        m = re.search(r"the others \((\S+)\) do not answer", detail)
+    else:
+        return []
+    names = m.group(1).split(",") if m else []
+    if not names and ns_ev:
+        names = [n for n, a in ns_ev.get("addresses", {}).items() if a != "NXDOMAIN"]
+    return names
+
+
 def assess_takeover(host: str, chain: List[str], risk: str, detail: str,
                     ns_ev: Optional[Dict[str, Any]] = None, abuse: Optional[List[str]] = None,
-                    was_dangling: bool = False, lapsed: str = "") -> Dict[str, str]:
+                    was_dangling: bool = False, lapsed: str = "",
+                    dead_ns: Optional[List[str]] = None) -> Dict[str, str]:
     """Final takeover verdict, derived only from the evidence fields. `risk`/`detail` are
     detect_takeover's observation; the returned risk/detail replace them, so a protected
     or unverified record never carries an unconditional "claimable". Claimability is
@@ -1793,6 +1849,19 @@ def assess_takeover(host: str, chain: List[str], risk: str, detail: str,
             out["detail"] = (f"claimable-ns-domain: delegated to {','.join(hit)}; "
                              f"{','.join(free)} not registered; {len(hit)} of {len(addr)} nameservers")
             out["evidence"] = ";".join(f"{r}={regs[r]}" for r in sorted(regs))
+    if out["outcome"] == "none" and dead_ns:
+        hosted = [(n, dns_host_of(n)) for n in dead_ns]
+        hosted = [(n, hp) for n, hp in hosted if hp]
+        if hosted:
+            rank = {"open": 0, "pool": 1, "shared": 2}
+            provider, policy = min((hp for _, hp in hosted), key=lambda hp: rank[hp[1]])
+            outcome, rk, conf, why = _DNS_HOST_OUTCOME[policy]
+            at = [n for n, hp in hosted if hp == (provider, policy)]
+            out.update(outcome=outcome, risk=rk, confidence=conf, target_missing="Yes",
+                       recreatable=f"{policy} (DNS host policy)", binding="N/A")
+            out["detail"] = (f"{outcome}: delegated to {provider} ({','.join(at)}), which does not serve the zone; "
+                             f"{why}; {len(at)} of {len(dead_ns)} non-answering nameservers")
+            out["evidence"] = f"dns_host={provider};policy={policy};nameservers={','.join(at)}"
     if out["outcome"] != "none":
         out["verified"] = "No (manual)"
         if out["risk"] != "No":
@@ -3916,7 +3985,9 @@ def process_domain(domain: str, session: requests.Session, args: argparse.Namesp
             rec.cname_domain_lapsed = lapsed or "None"
         obs_risk, obs_detail = detect_takeover(dns_bits["chain"], body)
         tk = assess_takeover(domain, dns_bits["chain"], obs_risk, obs_detail, ns_ev,
-                             abuse=abuse, was_dangling=was_dangling, lapsed=lapsed)
+                             abuse=abuse, was_dangling=was_dangling, lapsed=lapsed,
+                             dead_ns=dead_delegation_ns(rec.dangling_class, rec.dangling_status,
+                                                        rec.dangling_detail, ns_ev))
         (rec.takeover_risk, rec.takeover_detail, rec.takeover_outcome, rec.takeover_evidence,
          rec.takeover_target_missing, rec.takeover_recreatable, rec.takeover_binding_protected,
          rec.takeover_confidence, rec.takeover_claim_verified) = (
@@ -6207,6 +6278,45 @@ def selftest() -> int:
         _wpq.send_email = _saved_send
     check("  issue: CLP-" in _wpq.email_body("x", [dict(_ev2[0])]),
           "issues: the alert mail names the issue id")
+
+    # --- 26.12.9 dead delegations and DNS hosts where a deleted zone can be re-created
+    check(dns_host_of("ns1.digitalocean.com") == ("DigitalOcean", "open")
+          and dns_host_of("ns-254.awsdns-31.com.") == ("AWS Route 53", "pool")
+          and dns_host_of("ns62.hostgator.mx") == ("HostGator", "shared") and dns_host_of("ns1.example.com") is None,
+          "dns host: nameservers matched to their DNS host and its zone policy")
+    _lame_do = "Lame delegation: ns1.digitalocean.com,ns2.digitalocean.com do not answer for t.example"
+    _tk = assess_takeover("t.example", [], "No", "N/A", {},
+                          dead_ns=dead_delegation_ns("lame-delegation", "Possibly", _lame_do, {}))
+    check(_tk["outcome"] == "claimable-by-policy" and _tk["risk"] == "Yes" and "DigitalOcean" in _tk["detail"]
+          and _tk["detail"].endswith("claim not verified"),
+          "dns host: lame delegation to an open DNS host is claimable-by-policy")
+    _tk = assess_takeover("r.example", [], "No", "N/A", {}, dead_ns=dead_delegation_ns(
+        "lame-delegation", "Possibly", "Lame delegation: ns-1.awsdns-01.org,ns9.example.net do not answer for r.example", {}))
+    check(_tk["outcome"] == "potentially-reclaimable" and _tk["risk"] == "Possibly" and "1 of 2" in _tk["detail"],
+          "dns host: lame delegation partly at a pooled DNS host is potentially-reclaimable")
+    _tk = assess_takeover("o.example", [], "No", "N/A", {}, dead_ns=dead_delegation_ns(
+        "lame-delegation", "Possibly", "Lame delegation: ns1.example.com,ns2.example.com do not answer for o.example", {}))
+    check(_tk["outcome"] == "none" and _tk["risk"] == "No",
+          "dns host: lame delegation to the owner's own nameservers stays unclaimable")
+    check(dead_delegation_ns("dangling-delegation", "Possibly", "Some NS unresolvable: a.example", {}) == []
+          and dead_delegation_ns("ok", "No", "N/A", {}) == [],
+          "dns host: only dead delegations are judged")
+    _saved_res = RESOLVER.resolve
+
+    def _fake_resolve(name, rtype="A", *a, **k):
+        if name.startswith("gone."):
+            raise dns.resolver.NXDOMAIN()
+        return ["192.0.2.1"]
+    try:
+        RESOLVER.resolve = _fake_resolve
+        _st5, _det5, _cls5 = detect_dangling("d.example", [], ["gone.example.net", "ns1.example.net"], False, "SERVFAIL")
+        _st6, _, _ = detect_dangling("d.example", [], ["gone.example.net", "ns1.example.net"], True, "OK")
+    finally:
+        RESOLVER.resolve = _saved_res
+    check(_st5 == "Yes" and _cls5 == "dangling-delegation" and "the others (ns1.example.net) do not answer" in _det5
+          and _st6 == "Possibly"
+          and dead_delegation_ns(_cls5, _st5, _det5, {}) == ["ns1.example.net"],
+          "dangling: one nameserver gone and the rest not answering is dead (Yes), not partial")
 
     print(f"selftest: {'ALL PASS' if ok else 'FAILURES'}", file=sys.stderr)
     return 0 if ok else 1

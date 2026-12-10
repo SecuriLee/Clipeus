@@ -428,6 +428,7 @@ from the evidence columns, so a protected or unverified record never says "claim
 | `claimable-by-policy` | target gone and the provider documents that deleted names are released | `Yes` |
 | `claimable-by-signature` | the provider serves its own "no such site" page | `Yes` |
 | `claimable-ns-domain` | the name is delegated to a nameserver whose registrable domain the registry reports as not registered | `Yes` |
+| `claimable-by-policy` / `potentially-reclaimable` (delegation) | a lame or dead delegation to a DNS host where the deleted zone can be created again by a customer (open) or with repeated attempts (pooled nameservers, shared hosting) | `Yes` / `Possibly` |
 | `claimable-cname-domain` | a dangling CNAME points into a domain the registry reports as not registered (`cname_domain_lapsed`): whoever registers it answers for the name | `Yes` |
 | `hijack-suspected` | the page serves search spam (`content_abuse`); High when the name points at a takeover-class provider or was dangling, Medium otherwise | `Yes` |
 | `verified` | only by an analyst, through `--overrides` | as set |
@@ -591,8 +592,16 @@ Two independent modes:
   split without spaces (`"v=spf1" "mx"` → `v=spf1mx`) are flagged `spf_malformed_version`,
   and `spf_raw_chunks` shows the strings as published.
 - **Dangling / takeover** — judged on the name's **own** delegation, never the parent
-  zone's. `dangling_class`: `dangling-cname`, `dangling-delegation` (NS hosts gone),
-  `lame-delegation` (delegated servers do not answer), `unresponsive-cloud-ip` (cloud
+  zone's. `dangling_class`: `dangling-cname`, `dangling-delegation` (NS hosts gone; status
+  `Yes` when every nameserver is gone, or when some are gone and the rest do not answer for
+  the zone, so the domain resolves to nothing), `lame-delegation` (delegated servers do not
+  answer). A lame or dead delegation to a DNS host where someone else can create the deleted
+  zone again is a takeover: `claimable-by-policy` for hosts where any customer can add any
+  domain (DigitalOcean, Linode), `potentially-reclaimable` for pooled nameservers (Route 53,
+  Google Cloud DNS, Azure DNS: repeated zone creation can land on the delegated servers) and
+  shared hosting (HostGator; ownership checks not established). The tuning key
+  `dns_host_policy` adds hosts: `{"dns.example.net": ["Example DNS", "shared"]}` (policies `open`,
+  `pool`, `shared`). A delegation to the owner's own nameservers stays unclaimable. `unresponsive-cloud-ip` (cloud
   address answering on no probed port), `orphan-risk` (a CNAME into a provider whose
   names anyone can register again after deletion, with no verification record binding
   it to the host: held only while the owner keeps the resource; `idle: ...` detail when
