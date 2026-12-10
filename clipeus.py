@@ -45,7 +45,7 @@ See README.md for the full option and dependency reference.
 
 from __future__ import annotations
 
-__version__ = "26.12.6"
+__version__ = "26.12.7"
 
 import argparse
 import base64
@@ -6118,6 +6118,30 @@ def selftest() -> int:
     check("tls_pq_kex" not in _wpq.snapshot({"tls_pq_kex": "timeout", "checks": "pq=timeout"})
           and _wpq.snapshot({"tls_pq_kex": "no", "tls_pq_group": "X25519", "checks": "pq=failed"})["tls_pq_group"] == "X25519",
           "watch: a pq probe that did not finish is left out of the snapshot")
+
+    # --- 26.12.7 a dangling CNAME deleted from DNS: the fix is never mailed, even the run after
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    _dg = {"dns_status": "NXDOMAIN", "cname": "gone.azurewebsites.net", "disposition": "dangling",
+           "dangling_status": "Yes", "dangling_class": "dangling-cname", "takeover_risk": "Possibly",
+           "takeover_outcome": "potentially-reclaimable", "risk_score": 80, "checks": "dns=passed"}
+    _gn = {"dns_status": "NXDOMAIN", "cname": "N/A", "disposition": "dead-dns", "dangling_status": "No",
+           "dangling_class": "nxdomain", "takeover_risk": "No", "takeover_outcome": "none", "risk_score": 0,
+           "checks": "dns=passed"}
+    _st = {"hosts": {"x.example.com": {"tier": _wpq.tier_of(_dg), "snapshot": _wpq.snapshot(_dg)}}}
+    _now, _runs = _dt.now(_tz.utc), []
+    for _day in (0, 0.25, 7.5):
+        _ev = []
+        _ret = _wpq._merge_results(_st, [("x.example.com", dict(_gn))], [], _ev, lambda m: None,
+                                   _now + _td(days=_day), 40, 7, 300)
+        _runs.append(([(e["severity"], e["kind"]) for e in _ev], _ret))
+    check(("info", "risk-cleared") in _runs[0][0] and all(s == "info" for s, _ in _runs[0][0])
+          and _runs[1][0] == [("info", "record-removed")] and _runs[2][1] == ["x.example.com"],
+          "watch: deleted dangling CNAME clears quietly, removal confirmed as info, retired after keep days")
+    _live = _wpq.compare("y.example.com", "high", {"dns_status": "OK", "cname": "a.example.net", "disposition": "live",
+                                                    "http_status": "200"},
+                         {"dns_status": "NXDOMAIN", "cname": "N/A", "disposition": "dead-dns", "dangling_status": "No"})
+    check(("warning", "disposition-changed") in [(e["severity"], e["kind"]) for e in _live],
+          "watch: a serving host that vanishes from DNS still alerts (disposition)")
 
     print(f"selftest: {'ALL PASS' if ok else 'FAILURES'}", file=sys.stderr)
     return 0 if ok else 1

@@ -849,7 +849,7 @@ so a record that is fixed and broken again is still seen.
 |---|---|
 | critical | takeover risk rises; spam appears; a dead high-tier name starts serving; a new certificate on a high-tier name; an unregistered nameserver domain gets registered |
 | warning | a host starts dangling, or its dangling class changes, without a takeover risk (`became-dangling` / `dangling-changed`: a dead nameserver in a registered domain, a lame delegation, a cloud IP answering on nothing); CNAME, addresses, nameservers or open ports change; a host that offered post-quantum key exchange stops (`pq-kex-lost`); disposition or title changes on a high-tier host; risk score up by 20 or more |
-| info | risk cleared (and the DNS changes that come with the fix); a name re-labelled or found as `orphan-risk` (still resolves; its loss alerts as a dangling CNAME); content changes on elevated hosts; post-quantum key exchange appears (`pq-kex-gained`); tier changes; a move inside the provider the name already uses |
+| info | risk cleared (and the DNS changes that come with the fix); a name re-labelled or found as `orphan-risk` (still resolves; its loss alerts as a dangling CNAME); content changes on elevated hosts; post-quantum key exchange appears (`pq-kex-gained`); a record removed from a name that no longer exists and does not dangle (`record-removed`: the clean-up, typically confirmed a run after a dangling CNAME is deleted); tier changes; a move inside the provider the name already uses |
 
 A field whose check did not run in either record (for example ports with `--ports none`)
 is not compared, so "not looked at" never reads as "gone"; nor is the output of a check

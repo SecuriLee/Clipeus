@@ -386,10 +386,18 @@ def compare(host: str, tier: str, old: Dict[str, Any], new: Dict[str, Any]) -> L
     same_hop = bool(_first_hop(old.get("cname"))) and _first_hop(old.get("cname")) == _first_hop(new.get("cname"))
     same_asn = not _empty(old.get("asn")) and str(old.get("asn")) == str(new.get("asn"))
     same_v6 = _same_v6_allocation(old.get("ipv6"), new.get("ipv6"))
+    # A record removed from a name that no longer exists at all, and does not dangle, is a
+    # clean-up (often the fix for a dangling record, confirmed a run after the risk cleared
+    # because one empty answer is held back): logged, not mailed.
+    gone = (new.get("dns_status") == "NXDOMAIN" and new.get("dangling_status") not in dangling
+            and new.get("takeover_risk") not in dangling)
     for f, kind in (("cname", "dns-target-changed"), ("a_records", "address-changed"),
                     ("ipv6", "address-changed"), ("ns_servers", "nameservers-changed"),
                     ("ports", "ports-changed")):
-        if changed(f):
+        if changed(f) and gone and f != "ports" and _empty(new.get(f)):
+            add("info", "record-removed", f"{f} removed: {old.get(f)} (name no longer exists)",
+                f, old.get(f), new.get(f))
+        elif changed(f):
             internal = resolves and (same_hop if f == "cname" else
                                      f in ("a_records", "ipv6") and (same_hop or same_asn
                                                                      or (f == "ipv6" and same_v6)))
